@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
-import 'package:chat/core/network/websocket_service.dart';
+import 'package:chat/core/providers.dart';
 import 'package:chat/features/mask_traffic/message_size_tracker.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class TrafficMaskingService {
@@ -14,10 +12,9 @@ class TrafficMaskingService {
 
   TrafficMaskingService(this._ref);
 
-  Duration get _randomInterval => Duration(seconds: 30 + _random.nextInt(90));
+  Duration get _randomInterval => Duration(seconds: 30 + _random.nextInt(91));
 
   void start() {
-    debugPrint("Scheduling the next dummy");
     _scheduleNext();
   }
 
@@ -29,29 +26,14 @@ class TrafficMaskingService {
   void _scheduleNext() {
     _timer?.cancel();
     _timer = Timer(_randomInterval, () {
-      debugPrint("Sending dummy");
       _sendDummy();
       _scheduleNext();
     });
   }
 
   void _sendDummy() {
-    try {
-      final tracker = _ref.read(messageSizeTrackerProvider);
-      final wsService = _ref.read(webSocketServiceProvider);
-
-      if (wsService.isConnected) {
-        final payloadSize = tracker.realisticSize();
-        debugPrint("Dummy size: $payloadSize");
-        final dummyBytes = List.generate(
-          payloadSize,
-          (_) => _random.nextInt(256),
-        );
-        wsService.sendDummy(base64Encode(dummyBytes));
-      }
-    } catch (e) {
-      debugPrint('Dummy traffic send failed: $e');
-    }
+    final tracker = _ref.read(messageSizeTrackerProvider);
+    _ref.read(webSocketServiceProvider).sendDummy(tracker.realisticSize());
   }
 }
 

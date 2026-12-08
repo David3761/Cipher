@@ -1,7 +1,5 @@
 import 'package:chat/core/providers.dart';
 import 'package:chat/features/key_management/key_controller.dart';
-import 'package:chat/features/mask_traffic/traffic_masking_service.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 final maskTrafficProvider = AsyncNotifierProvider<MaskTrafficNotifier, bool>(
@@ -29,13 +27,5 @@ class MaskTrafficNotifier extends AsyncNotifier<bool> {
 
     await storage.setMaskTrafficEnabled(pubKey, next);
     state = AsyncData(next);
-
-    if (next) {
-      ref.read(trafficMaskingServiceProvider).start();
-      debugPrint("Traffic masking started");
-    } else {
-      ref.read(trafficMaskingServiceProvider).stop();
-      debugPrint("Traffic masking stopped");
-    }
   }
 }

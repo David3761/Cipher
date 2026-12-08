@@ -16,6 +16,7 @@ import 'package:chat/core/widgets/titled_settings_section.dart';
 import 'package:chat/features/profile/show_qr_modal.dart';
 import 'package:chat/features/mask_traffic/mask_traffic_provider.dart';
 import 'package:chat/features/tor/tor_info.dart';
+import 'package:chat/features/tor/tor_service.dart';
 import 'package:chat/features/tor/tor_toggle_notifier.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -115,7 +116,11 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
   void _handleSwitchAccount(String pubKey) async {
     await ref.read(keyControllerProvider.notifier).login(pubKey);
-    if (mounted) Navigator.pop(context);
+    if (mounted) {
+      Navigator.of(
+        context,
+      ).pushNamedAndRemoveUntil(AppRouter.authWrapper, (_) => false);
+    }
   }
 
   void _handleLogout() async {
@@ -540,44 +545,46 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                                 ),
                               ),
                         ),
-                        SettingsOption(
-                          title: 'Route through TOR',
-                          customIcon: SvgPicture.asset(
-                            'assets/tor.svg',
-                            width: 22,
-                            height: 22,
-                            colorFilter: ColorFilter.mode(
-                              Theme.of(context).iconTheme.color!,
-                              BlendMode.srcIn,
-                            ),
-                          ),
-                          callback: () {},
-                          hasArrow: false,
-                          onInfoPressed: () => showTorInfo(context),
-                          trailing: ref
-                              .watch(torToggleProvider)
-                              .maybeWhen(
-                                data: (enabled) => Transform.scale(
-                                  scale: 0.75,
-                                  child: Switch(
-                                    value: enabled,
-                                    onChanged: (_) => ref
-                                        .read(torToggleProvider.notifier)
-                                        .toggle(context),
-                                    activeThumbColor: AppColors.primaryBlue,
-                                    materialTapTargetSize:
-                                        MaterialTapTargetSize.shrinkWrap,
-                                  ),
-                                ),
-                                orElse: () => const SizedBox(
-                                  width: 24,
-                                  height: 24,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                ),
+                        if (torAvailable) ...[
+                          SettingsOption(
+                            title: 'Route through TOR',
+                            customIcon: SvgPicture.asset(
+                              'assets/tor.svg',
+                              width: 22,
+                              height: 22,
+                              colorFilter: ColorFilter.mode(
+                                Theme.of(context).iconTheme.color!,
+                                BlendMode.srcIn,
                               ),
-                        ),
+                            ),
+                            callback: () {},
+                            hasArrow: false,
+                            onInfoPressed: () => showTorInfo(context),
+                            trailing: ref
+                                .watch(torToggleProvider)
+                                .maybeWhen(
+                                  data: (enabled) => Transform.scale(
+                                    scale: 0.75,
+                                    child: Switch(
+                                      value: enabled,
+                                      onChanged: (_) => ref
+                                          .read(torToggleProvider.notifier)
+                                          .toggle(context),
+                                      activeThumbColor: AppColors.primaryBlue,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
+                                  orElse: () => const SizedBox(
+                                    width: 24,
+                                    height: 24,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                ),
+                          ),
+                        ],
                         SettingsOption(
                           title: 'Log Out',
                           iconData: FontAwesomeIcons.arrowRightFromBracket,

@@ -2,6 +2,7 @@ import 'package:chat/core/network/websocket_service.dart';
 import 'package:chat/features/chat/chat_repository.dart';
 import 'package:chat/features/contacts/contacts_repository.dart';
 import 'package:chat/features/key_management/key_controller.dart';
+import 'package:chat/features/mask_traffic/message_size_tracker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'security/crypto_service.dart';
 import 'security/secure_storage_service.dart';
@@ -39,7 +40,7 @@ final databaseProvider = FutureProvider<AppDatabase>((ref) async {
 });
 
 final webSocketServiceProvider = Provider<WebSocketService>((ref) {
-  final service = WebSocketService();
+  final service = WebSocketService(ref.read(messageSizeTrackerProvider));
 
   ref.onDispose(() {
     service.disconnect();

@@ -6,7 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 class SettingsOption extends StatelessWidget {
   final String title;
-  final IconData? iconData;
+  final FaIconData? iconData;
   final SvgPicture? customIcon;
   final VoidCallback callback;
   final bool? hasArrow;

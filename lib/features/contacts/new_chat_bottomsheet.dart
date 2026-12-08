@@ -246,7 +246,7 @@ class _NewChatSheetState extends ConsumerState<NewChatSheet> {
 }
 
 class _SheetAction extends StatelessWidget {
-  final IconData icon;
+  final FaIconData icon;
   final Color iconColor;
   final String label;
   final VoidCallback onTap;

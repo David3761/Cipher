@@ -2,24 +2,55 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:chat/features/mask_traffic/message_size_tracker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:socks5_proxy/socks_client.dart';
+import 'package:uuid/uuid.dart';
+
+/// Computes the proof for the relay's login challenge from the relay's
+/// ephemeral public key and the random challenge bytes.
+typedef ChallengeSolver =
+    Uint8List Function(Uint8List ephemeralPublicKey, Uint8List challenge);
 
 class WebSocketService {
+  /// The relay endpoint, overridable with `--dart-define=RELAY_URL=<url>`.
+  /// The port is explicit because on the Tor path the SOCKS connection
+  /// factory dials the URI's port exactly as given.
+  static const _relayUrl = String.fromEnvironment(
+    'RELAY_URL',
+    defaultValue: 'wss://secure-relay-server-production.up.railway.app:443/ws',
+  );
+
+  /// The largest frame sent to the relay, kept below its 128 KB read limit.
+  static const maxFrameLength = 120 * 1024;
+
+  /// The most recipients the relay accepts in one group frame.
+  static const _maxGroupRecipients = 256;
+
+  /// Creates a [WebSocketService] that records outgoing frame sizes in
+  /// [_sizeTracker].
+  WebSocketService(this._sizeTracker);
+
+  /// The tracker that shapes cover traffic after real frame sizes.
+  final MessageSizeTracker _sizeTracker;
+
+  /// The random source for cover-traffic payloads.
+  final _random = Random.secure();
+
   WebSocket? _socket;
+
+  /// The SOCKS-proxied HTTP client of the current Tor connection, if any.
+  HttpClient? _torClient;
+
   StreamController<Map<String, dynamic>>? _streamController;
   Stream<Map<String, dynamic>>? _broadcastStream;
   final List<Map<String, dynamic>> _messageQueue = [];
   bool _authenticated = false;
   Completer<void>? _authCompleter;
-  Future<Uint8List> Function(
-    Uint8List sealed,
-    Uint8List nonce,
-    Uint8List serverEphPub,
-  )?
-  _solveChallenge;
+
+  /// The solver for the current connection's login challenge.
+  ChallengeSolver? _solveChallenge;
 
   Stream<Map<String, dynamic>>? get incomingMessages => _broadcastStream;
 
@@ -27,84 +58,62 @@ class WebSocketService {
       ?.where((msg) => msg['type'] == 'ack')
       .map((msg) => msg['message_id'] as String);
 
+  /// Whether the socket is open and the relay has accepted the login proof.
   bool get isConnected =>
-      _socket != null && _socket!.readyState == WebSocket.open;
+      _authenticated && _socket?.readyState == WebSocket.open;
 
+  /// Connects to the relay as [myPublicKey] and completes once the relay has
+  /// confirmed the login proof. When [torProxyPort] is set, the connection
+  /// goes through Tor's SOCKS proxy and the hostname is resolved by Tor.
   Future<void> connect(
     String myPublicKey, {
+    required ChallengeSolver solveChallenge,
     int? torProxyPort,
-    Future<Uint8List> Function(
-      Uint8List sealed,
-      Uint8List nonce,
-      Uint8List serverEphPub,
-    )?
-    solveChallenge,
   }) async {
-    final String wsUrl =
-        'wss://secure-relay-server-production.up.railway.app/ws?pubkey=$myPublicKey';
-
     try {
+      final HttpClient? torClient;
       if (torProxyPort != null) {
-        _socket = await _connectViaTor(wsUrl, torProxyPort);
+        torClient = HttpClient();
+        SocksTCPClient.assignToHttpClient(torClient, [
+          ProxySettings(InternetAddress.loopbackIPv4, torProxyPort),
+        ]);
       } else {
-        _socket = await WebSocket.connect(
-          wsUrl,
-          headers: {"X-App-Secret": dotenv.env['APP_SECRET'] ?? ''},
-        );
+        torClient = null;
       }
+      _torClient = torClient;
 
-      _socket!.pingInterval = const Duration(seconds: 30);
+      final socket = await WebSocket.connect(
+        _relayUrl,
+        headers: {
+          'X-App-Secret': dotenv.env['APP_SECRET'] ?? '',
+          'X-Public-Key': myPublicKey,
+        },
+        customClient: torClient,
+      ).timeout(const Duration(seconds: 60));
+      socket.pingInterval = const Duration(seconds: 30);
 
-      if (solveChallenge != null) {
-        _solveChallenge = solveChallenge;
-        _authenticated = false;
-        _authCompleter = Completer<void>();
-      } else {
-        _authenticated = true;
-      }
+      final authCompleter = Completer<void>();
+      _socket = socket;
+      _solveChallenge = solveChallenge;
+      _authenticated = false;
+      _authCompleter = authCompleter;
 
-      _setupStream();
+      _setupStream(socket);
 
-      if (solveChallenge != null) {
-        await _authCompleter!.future.timeout(
-          const Duration(seconds: 20),
-          onTimeout: () => throw Exception('Authentication timed out'),
-        );
-      }
+      await authCompleter.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () => throw TimeoutException('Authentication timed out'),
+      );
 
-      debugPrint('WebSocket Connected: $wsUrl (tor: ${torProxyPort != null})');
+      debugPrint('WebSocket connected (tor: ${torProxyPort != null})');
     } catch (e) {
-      debugPrint('WebSocket Connection Failed: $e');
+      debugPrint('WebSocket connection failed: $e');
+      disconnect();
       throw Exception('Failed to connect: $e');
     }
   }
 
-  Future<WebSocket> _connectViaTor(String wsUrl, int proxyPort) async {
-    final uri = Uri.parse(wsUrl);
-    final client = HttpClient();
-
-    SocksTCPClient.assignToHttpClient(client, [
-      ProxySettings(InternetAddress.loopbackIPv4, proxyPort, password: null),
-    ]);
-
-    final request = await client.openUrl('GET', uri);
-    request.headers.set('X-App-Secret', dotenv.env['APP_SECRET'] ?? '');
-    request.headers.set('Connection', 'Upgrade');
-    request.headers.set('Upgrade', 'websocket');
-    request.headers.set('Sec-WebSocket-Version', '13');
-    final key = base64Encode(
-      List<int>.generate(16, (_) => Random.secure().nextInt(256)),
-    );
-    request.headers.set('Sec-WebSocket-Key', key);
-
-    final response = await request.close();
-    return WebSocket.fromUpgradedSocket(
-      await response.detachSocket(),
-      serverSide: false,
-    );
-  }
-
-  void _setupStream() {
+  void _setupStream(WebSocket socket) {
     _streamController = StreamController<Map<String, dynamic>>.broadcast(
       onListen: () {
         for (final msg in _messageQueue) {
@@ -114,27 +123,23 @@ class WebSocketService {
       },
     );
 
-    _socket!.listen(
+    socket.listen(
       (event) {
         if (event is! String) return;
         Map<String, dynamic> decoded;
         try {
           decoded = jsonDecode(event) as Map<String, dynamic>;
         } catch (e) {
-          debugPrint('Failed to decode message: $e');
+          debugPrint('Failed to decode frame: $e');
           return;
         }
 
-        if (!_authenticated && decoded['type'] == 'challenge') {
-          _handleChallenge(decoded).catchError((e) {
-            _authCompleter?.completeError(e);
-          });
+        if (!_authenticated) {
+          _handleAuthFrame(socket, decoded);
           return;
         }
 
-        if (!_authenticated) return;
-
-        if (_streamController!.hasListener) {
+        if (_streamController?.hasListener ?? false) {
           _streamController?.add(decoded);
         } else {
           _messageQueue.add(decoded);
@@ -142,49 +147,66 @@ class WebSocketService {
       },
       onError: (e) {
         debugPrint('WebSocket error: $e');
-        if (_authCompleter != null && !_authCompleter!.isCompleted) {
-          _authCompleter!.completeError(e);
-        }
+        _failAuthentication(e);
         _streamController?.addError(e);
       },
       onDone: () {
-        debugPrint('WebSocket Disconnected');
-        if (_authCompleter != null && !_authCompleter!.isCompleted) {
-          _authCompleter!.completeError(
-            Exception('Connection closed during authentication'),
-          );
-        }
+        debugPrint('WebSocket closed');
+        _failAuthentication(
+          Exception('Connection closed during authentication'),
+        );
         _streamController?.close();
       },
     );
 
-    _broadcastStream = _streamController!.stream;
+    _broadcastStream = _streamController?.stream;
   }
 
-  Future<void> _handleChallenge(Map<String, dynamic> msg) async {
-    final solver = _solveChallenge!;
+  /// Answers the relay's challenge, and marks the connection authenticated
+  /// only after the relay confirms the proof with `auth_ok`.
+  void _handleAuthFrame(WebSocket socket, Map<String, dynamic> frame) {
+    switch (frame['type']) {
+      case 'challenge':
+        final solver = _solveChallenge;
+        try {
+          if (solver == null) throw StateError('No challenge solver set.');
+          final ephemeralPublicKey = _hexDecode(
+            frame['ephemeral_pub'] as String,
+          );
+          final challenge = _hexDecode(frame['challenge'] as String);
+          if (ephemeralPublicKey.length != 32 || challenge.length != 32) {
+            throw const FormatException('Malformed login challenge.');
+          }
+          final proof = solver(ephemeralPublicKey, challenge);
+          socket.add(
+            jsonEncode({
+              'type': 'challenge_response',
+              'proof': _hexEncode(proof),
+            }),
+          );
+        } catch (e) {
+          _failAuthentication(e);
+        }
+      case 'auth_ok':
+        _authenticated = true;
+        final completer = _authCompleter;
+        if (completer != null && !completer.isCompleted) completer.complete();
+    }
+  }
 
-    final ephPubBytes = _hexDecode(msg['ephemeral_pub'] as String);
-    final nonceBytes = _hexDecode(msg['nonce'] as String);
-    final sealedBytes = base64Decode(msg['sealed'] as String);
-
-    final solution = await solver(sealedBytes, nonceBytes, ephPubBytes);
-
-    _socket!.add(
-      jsonEncode({
-        'type': 'challenge_response',
-        'solution': _hexEncode(solution),
-      }),
-    );
-
-    _authenticated = true;
-    _authCompleter?.complete();
+  /// Fails a pending login with [error], if one is still waiting.
+  void _failAuthentication(Object error) {
+    final completer = _authCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.completeError(error);
+    }
   }
 
   static Uint8List _hexDecode(String hex) {
+    if (hex.length.isOdd) throw const FormatException('Invalid hex string.');
     final bytes = Uint8List(hex.length ~/ 2);
-    for (int i = 0; i < hex.length; i += 2) {
-      bytes[i ~/ 2] = int.parse(hex.substring(i, i + 2), radix: 16);
+    for (var index = 0; index < hex.length; index += 2) {
+      bytes[index ~/ 2] = int.parse(hex.substring(index, index + 2), radix: 16);
     }
     return bytes;
   }
@@ -193,63 +215,113 @@ class WebSocketService {
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
-  int sendMessage({
+  void sendMessage({
     required String messageId,
     required String senderPubKey,
     required String recipientPubKey,
     required String encryptedBlob,
   }) {
-    if (_socket == null || _socket!.readyState != WebSocket.open) {
-      debugPrint('Cannot send message: WebSocket disconnected.');
-      throw Exception('WebSocket is not connected.');
-    }
-
-    final payload = jsonEncode({
-      'type': 'message',
-      'message_id': messageId,
-      'sender_pub_key': senderPubKey,
-      'recipient_pub_key': recipientPubKey,
-      'encrypted_blob': encryptedBlob,
-    });
-
-    _socket!.add(payload);
-    debugPrint('Message payload dispatched to server.');
-    return payload.length;
+    _sendFrame(
+      jsonEncode({
+        'type': 'message',
+        'message_id': messageId,
+        'sender_pub_key': senderPubKey,
+        'recipient_pub_key': recipientPubKey,
+        'encrypted_blob': encryptedBlob,
+      }),
+    );
   }
 
+  /// Sends one ciphertext per recipient. Recipients are split across several
+  /// frames sharing [messageId] when one frame would exceed the relay's size
+  /// or recipient limits.
   void sendGroupMessage({
     required String messageId,
     required String groupId,
     required String senderPubKey,
     required List<Map<String, String>> recipients,
   }) {
-    if (_socket == null || _socket!.readyState != WebSocket.open) {
-      throw Exception('WebSocket is not connected.');
+    const envelopeBudget = 512;
+    var batch = <Map<String, String>>[];
+    var batchLength = envelopeBudget;
+
+    void sendBatch() {
+      _sendFrame(
+        jsonEncode({
+          'type': 'group_message',
+          'message_id': messageId,
+          'group_id': groupId,
+          'sender_pub_key': senderPubKey,
+          'recipients': batch,
+        }),
+      );
     }
 
-    final payload = jsonEncode({
-      'type': 'group_message',
-      'message_id': messageId,
-      'group_id': groupId,
-      'sender_pub_key': senderPubKey,
-      'recipients': recipients,
-    });
-
-    _socket!.add(payload);
-    debugPrint('Group message payload dispatched to server.');
+    for (final recipient in recipients) {
+      final entryLength = jsonEncode(recipient).length + 1;
+      final isFull =
+          batchLength + entryLength > maxFrameLength ||
+          batch.length == _maxGroupRecipients;
+      if (batch.isNotEmpty && isFull) {
+        sendBatch();
+        batch = [];
+        batchLength = envelopeBudget;
+      }
+      batch.add(recipient);
+      batchLength += entryLength;
+    }
+    if (batch.isNotEmpty) sendBatch();
   }
 
-  void sendDummy(String blob) {
-    if (!isConnected) return;
-    _socket!.add(jsonEncode({'type': 'dummy', 'blob': blob}));
-    debugPrint("Sent dummy.");
+  /// Sends [frame] and records its size for cover traffic.
+  void _sendFrame(String frame) {
+    final socket = _socket;
+    if (socket == null || !isConnected) {
+      throw const SocketException('Not connected to the relay.');
+    }
+    if (frame.length > maxFrameLength) {
+      throw ArgumentError('The message is too large to send.');
+    }
+    socket.add(frame);
+    _sizeTracker.record(frame.length);
+  }
+
+  /// Sends a cover-traffic frame whose total length is close to
+  /// [targetLength]. Like real frames, it carries a fresh message ID and the
+  /// relay answers it with an ack.
+  void sendDummy(int targetLength) {
+    final socket = _socket;
+    if (socket == null || !isConnected) return;
+
+    final messageId = const Uuid().v4();
+    final overhead = jsonEncode({
+      'type': 'dummy',
+      'message_id': messageId,
+      'blob': '',
+    }).length;
+    final byteCount = max(0, targetLength - overhead) ~/ 4 * 3;
+    final blob = base64Encode(
+      List<int>.generate(byteCount, (_) => _random.nextInt(256)),
+    );
+    socket.add(
+      jsonEncode({'type': 'dummy', 'message_id': messageId, 'blob': blob}),
+    );
+  }
+
+  /// Confirms to the relay that a message from the offline queue was
+  /// processed, so the relay can delete its copy.
+  void acknowledgeQueued(String messageId) {
+    final socket = _socket;
+    if (socket == null || !isConnected) return;
+    socket.add(jsonEncode({'type': 'received', 'message_id': messageId}));
   }
 
   Future<void> disconnectGracefully(String publicKeyHex) async {
-    if (_socket == null) return;
+    final socket = _socket;
+    if (socket == null) return;
 
     try {
-      _socket!.add(
+      socket.add(
         jsonEncode({'type': 'disconnect', 'sender_pub_key': publicKeyHex}),
       );
       await Future.delayed(const Duration(milliseconds: 200));
@@ -263,6 +335,8 @@ class WebSocketService {
   void disconnect() {
     _socket?.close();
     _socket = null;
+    _torClient?.close(force: true);
+    _torClient = null;
     _streamController?.close();
     _streamController = null;
     _broadcastStream = null;
@@ -270,12 +344,5 @@ class WebSocketService {
     _authenticated = false;
     _authCompleter = null;
     _solveChallenge = null;
-    debugPrint('WebSocket Disconnected');
   }
 }
-
-final webSocketServiceProvider = Provider<WebSocketService>((ref) {
-  final service = WebSocketService();
-  ref.onDispose(() => service.disconnect());
-  return service;
-});

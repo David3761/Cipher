@@ -2,6 +2,7 @@ import 'package:chat/core/theme/theme.dart';
 import 'package:chat/core/widgets/skeleton_bone.dart';
 import 'package:chat/core/widgets/skeletonizer.dart';
 import 'package:chat/features/contacts/contact_request_controller.dart';
+import 'package:chat/features/contacts/contact_request_modal.dart';
 import 'package:chat/features/contacts/contacts_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -108,7 +109,13 @@ class ContactRequestsScreen extends ConsumerWidget {
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),
-                      onPressed: () => controller.accept(contact),
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        final isSent = await controller.accept(contact);
+                        if (!isSent) {
+                          messenger.showSnackBar(acceptFailedSnackBar);
+                        }
+                      },
                       child: const Text('Accept'),
                     ),
                   ],

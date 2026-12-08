@@ -1116,6 +1116,17 @@ class $GroupsTable extends Groups with TableInfo<$GroupsTable, Group> {
         type: DriftSqlType.blob,
         requiredDuringInsert: false,
       );
+  static const VerificationMeta _inviteTokenMeta = const VerificationMeta(
+    'inviteToken',
+  );
+  @override
+  late final GeneratedColumn<String> inviteToken = GeneratedColumn<String>(
+    'invite_token',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -1123,6 +1134,7 @@ class $GroupsTable extends Groups with TableInfo<$GroupsTable, Group> {
     name,
     createdAt,
     profilePicture,
+    inviteToken,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1168,6 +1180,15 @@ class $GroupsTable extends Groups with TableInfo<$GroupsTable, Group> {
         ),
       );
     }
+    if (data.containsKey('invite_token')) {
+      context.handle(
+        _inviteTokenMeta,
+        inviteToken.isAcceptableOrUnknown(
+          data['invite_token']!,
+          _inviteTokenMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -1197,6 +1218,10 @@ class $GroupsTable extends Groups with TableInfo<$GroupsTable, Group> {
         DriftSqlType.blob,
         data['${effectivePrefix}profile_picture'],
       ),
+      inviteToken: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}invite_token'],
+      ),
     );
   }
 
@@ -1212,12 +1237,17 @@ class Group extends DataClass implements Insertable<Group> {
   final String? name;
   final DateTime createdAt;
   final Uint8List? profilePicture;
+
+  /// The secret an admin puts in the group's QR invite. Join requests must
+  /// present it, so knowing the group ID alone isn't enough to get in.
+  final String? inviteToken;
   const Group({
     required this.id,
     required this.groupId,
     this.name,
     required this.createdAt,
     this.profilePicture,
+    this.inviteToken,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1231,6 +1261,9 @@ class Group extends DataClass implements Insertable<Group> {
     if (!nullToAbsent || profilePicture != null) {
       map['profile_picture'] = Variable<Uint8List>(profilePicture);
     }
+    if (!nullToAbsent || inviteToken != null) {
+      map['invite_token'] = Variable<String>(inviteToken);
+    }
     return map;
   }
 
@@ -1243,6 +1276,9 @@ class Group extends DataClass implements Insertable<Group> {
       profilePicture: profilePicture == null && nullToAbsent
           ? const Value.absent()
           : Value(profilePicture),
+      inviteToken: inviteToken == null && nullToAbsent
+          ? const Value.absent()
+          : Value(inviteToken),
     );
   }
 
@@ -1257,6 +1293,7 @@ class Group extends DataClass implements Insertable<Group> {
       name: serializer.fromJson<String?>(json['name']),
       createdAt: serializer.fromJson<DateTime>(json['createdAt']),
       profilePicture: serializer.fromJson<Uint8List?>(json['profilePicture']),
+      inviteToken: serializer.fromJson<String?>(json['inviteToken']),
     );
   }
   @override
@@ -1268,6 +1305,7 @@ class Group extends DataClass implements Insertable<Group> {
       'name': serializer.toJson<String?>(name),
       'createdAt': serializer.toJson<DateTime>(createdAt),
       'profilePicture': serializer.toJson<Uint8List?>(profilePicture),
+      'inviteToken': serializer.toJson<String?>(inviteToken),
     };
   }
 
@@ -1277,6 +1315,7 @@ class Group extends DataClass implements Insertable<Group> {
     Value<String?> name = const Value.absent(),
     DateTime? createdAt,
     Value<Uint8List?> profilePicture = const Value.absent(),
+    Value<String?> inviteToken = const Value.absent(),
   }) => Group(
     id: id ?? this.id,
     groupId: groupId ?? this.groupId,
@@ -1285,6 +1324,7 @@ class Group extends DataClass implements Insertable<Group> {
     profilePicture: profilePicture.present
         ? profilePicture.value
         : this.profilePicture,
+    inviteToken: inviteToken.present ? inviteToken.value : this.inviteToken,
   );
   Group copyWithCompanion(GroupsCompanion data) {
     return Group(
@@ -1295,6 +1335,9 @@ class Group extends DataClass implements Insertable<Group> {
       profilePicture: data.profilePicture.present
           ? data.profilePicture.value
           : this.profilePicture,
+      inviteToken: data.inviteToken.present
+          ? data.inviteToken.value
+          : this.inviteToken,
     );
   }
 
@@ -1305,7 +1348,8 @@ class Group extends DataClass implements Insertable<Group> {
           ..write('groupId: $groupId, ')
           ..write('name: $name, ')
           ..write('createdAt: $createdAt, ')
-          ..write('profilePicture: $profilePicture')
+          ..write('profilePicture: $profilePicture, ')
+          ..write('inviteToken: $inviteToken')
           ..write(')'))
         .toString();
   }
@@ -1317,6 +1361,7 @@ class Group extends DataClass implements Insertable<Group> {
     name,
     createdAt,
     $driftBlobEquality.hash(profilePicture),
+    inviteToken,
   );
   @override
   bool operator ==(Object other) =>
@@ -1326,7 +1371,11 @@ class Group extends DataClass implements Insertable<Group> {
           other.groupId == this.groupId &&
           other.name == this.name &&
           other.createdAt == this.createdAt &&
-          $driftBlobEquality.equals(other.profilePicture, this.profilePicture));
+          $driftBlobEquality.equals(
+            other.profilePicture,
+            this.profilePicture,
+          ) &&
+          other.inviteToken == this.inviteToken);
 }
 
 class GroupsCompanion extends UpdateCompanion<Group> {
@@ -1335,12 +1384,14 @@ class GroupsCompanion extends UpdateCompanion<Group> {
   final Value<String?> name;
   final Value<DateTime> createdAt;
   final Value<Uint8List?> profilePicture;
+  final Value<String?> inviteToken;
   const GroupsCompanion({
     this.id = const Value.absent(),
     this.groupId = const Value.absent(),
     this.name = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.profilePicture = const Value.absent(),
+    this.inviteToken = const Value.absent(),
   });
   GroupsCompanion.insert({
     this.id = const Value.absent(),
@@ -1348,6 +1399,7 @@ class GroupsCompanion extends UpdateCompanion<Group> {
     this.name = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.profilePicture = const Value.absent(),
+    this.inviteToken = const Value.absent(),
   }) : groupId = Value(groupId);
   static Insertable<Group> custom({
     Expression<int>? id,
@@ -1355,6 +1407,7 @@ class GroupsCompanion extends UpdateCompanion<Group> {
     Expression<String>? name,
     Expression<DateTime>? createdAt,
     Expression<Uint8List>? profilePicture,
+    Expression<String>? inviteToken,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -1362,6 +1415,7 @@ class GroupsCompanion extends UpdateCompanion<Group> {
       if (name != null) 'name': name,
       if (createdAt != null) 'created_at': createdAt,
       if (profilePicture != null) 'profile_picture': profilePicture,
+      if (inviteToken != null) 'invite_token': inviteToken,
     });
   }
 
@@ -1371,6 +1425,7 @@ class GroupsCompanion extends UpdateCompanion<Group> {
     Value<String?>? name,
     Value<DateTime>? createdAt,
     Value<Uint8List?>? profilePicture,
+    Value<String?>? inviteToken,
   }) {
     return GroupsCompanion(
       id: id ?? this.id,
@@ -1378,6 +1433,7 @@ class GroupsCompanion extends UpdateCompanion<Group> {
       name: name ?? this.name,
       createdAt: createdAt ?? this.createdAt,
       profilePicture: profilePicture ?? this.profilePicture,
+      inviteToken: inviteToken ?? this.inviteToken,
     );
   }
 
@@ -1399,6 +1455,9 @@ class GroupsCompanion extends UpdateCompanion<Group> {
     if (profilePicture.present) {
       map['profile_picture'] = Variable<Uint8List>(profilePicture.value);
     }
+    if (inviteToken.present) {
+      map['invite_token'] = Variable<String>(inviteToken.value);
+    }
     return map;
   }
 
@@ -1409,7 +1468,8 @@ class GroupsCompanion extends UpdateCompanion<Group> {
           ..write('groupId: $groupId, ')
           ..write('name: $name, ')
           ..write('createdAt: $createdAt, ')
-          ..write('profilePicture: $profilePicture')
+          ..write('profilePicture: $profilePicture, ')
+          ..write('inviteToken: $inviteToken')
           ..write(')'))
         .toString();
   }
@@ -3571,6 +3631,7 @@ typedef $$GroupsTableCreateCompanionBuilder =
       Value<String?> name,
       Value<DateTime> createdAt,
       Value<Uint8List?> profilePicture,
+      Value<String?> inviteToken,
     });
 typedef $$GroupsTableUpdateCompanionBuilder =
     GroupsCompanion Function({
@@ -3579,6 +3640,7 @@ typedef $$GroupsTableUpdateCompanionBuilder =
       Value<String?> name,
       Value<DateTime> createdAt,
       Value<Uint8List?> profilePicture,
+      Value<String?> inviteToken,
     });
 
 class $$GroupsTableFilterComposer
@@ -3612,6 +3674,11 @@ class $$GroupsTableFilterComposer
 
   ColumnFilters<Uint8List> get profilePicture => $composableBuilder(
     column: $table.profilePicture,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get inviteToken => $composableBuilder(
+    column: $table.inviteToken,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -3649,6 +3716,11 @@ class $$GroupsTableOrderingComposer
     column: $table.profilePicture,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<String> get inviteToken => $composableBuilder(
+    column: $table.inviteToken,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$GroupsTableAnnotationComposer
@@ -3674,6 +3746,11 @@ class $$GroupsTableAnnotationComposer
 
   GeneratedColumn<Uint8List> get profilePicture => $composableBuilder(
     column: $table.profilePicture,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get inviteToken => $composableBuilder(
+    column: $table.inviteToken,
     builder: (column) => column,
   );
 }
@@ -3711,12 +3788,14 @@ class $$GroupsTableTableManager
                 Value<String?> name = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<Uint8List?> profilePicture = const Value.absent(),
+                Value<String?> inviteToken = const Value.absent(),
               }) => GroupsCompanion(
                 id: id,
                 groupId: groupId,
                 name: name,
                 createdAt: createdAt,
                 profilePicture: profilePicture,
+                inviteToken: inviteToken,
               ),
           createCompanionCallback:
               ({
@@ -3725,12 +3804,14 @@ class $$GroupsTableTableManager
                 Value<String?> name = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<Uint8List?> profilePicture = const Value.absent(),
+                Value<String?> inviteToken = const Value.absent(),
               }) => GroupsCompanion.insert(
                 id: id,
                 groupId: groupId,
                 name: name,
                 createdAt: createdAt,
                 profilePicture: profilePicture,
+                inviteToken: inviteToken,
               ),
           withReferenceMapper: (p0) => p0
               .map((e) => (e.readTable(table), BaseReferences(db, table, e)))

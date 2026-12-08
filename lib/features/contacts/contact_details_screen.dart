@@ -313,7 +313,7 @@ class ContactDetailsScreen extends ConsumerWidget {
         title: const Text('Delete Contact?'),
         content: Text(
           'Are you sure you want to remove ${contact.alias}? '
-          'This will not delete your message history.',
+          'Your message history with them will also be deleted.',
         ),
         actions: [
           TextButton(

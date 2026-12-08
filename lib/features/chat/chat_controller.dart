@@ -5,7 +5,6 @@ import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/providers.dart';
 import 'package:chat/features/chat/message_payload.dart';
 import 'package:chat/features/key_management/key_controller.dart';
-import 'package:chat/features/mask_traffic/message_size_tracker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -29,7 +28,15 @@ class ChatController extends AsyncNotifier<void> {
 
       final messageId = const Uuid().v4();
 
-      if (contact.status == ContactStatus.pendingOut) {
+      // The caller's contact may be a snapshot from when the chat opened;
+      // the request could have been accepted since.
+      final currentContact =
+          await ref
+              .read(contactsRepositoryProvider)
+              ?.getContactByPublicKey(contact.publicKey) ??
+          contact;
+
+      if (currentContact.status == ContactStatus.pendingOut) {
         await repository.saveMessage(
           messageId: messageId,
           contactId: contactId,
@@ -74,13 +81,12 @@ class ChatController extends AsyncNotifier<void> {
       );
 
       try {
-        final size = wsService.sendMessage(
+        wsService.sendMessage(
           messageId: messageId,
           senderPubKey: myPubKey,
           recipientPubKey: contact.publicKey,
           encryptedBlob: encryptedBase64Blob,
         );
-        ref.read(messageSizeTrackerProvider).record(size);
 
         wsService.ackStream
             ?.firstWhere((id) => id == messageId)
@@ -130,7 +136,6 @@ class ChatController extends AsyncNotifier<void> {
       final cryptoService = ref.read(cryptoServiceProvider);
       final wsService = ref.read(webSocketServiceProvider);
       final storageService = ref.read(secureStorageProvider);
-      final messageSizeTracker = ref.read(messageSizeTrackerProvider);
 
       if (keyState.activeSecretKey == null) return;
       final myPubKey = await storageService.getLastActiveAccount();
@@ -157,13 +162,12 @@ class ChatController extends AsyncNotifier<void> {
         );
 
         try {
-          final size = wsService.sendMessage(
+          wsService.sendMessage(
             messageId: msg.messageId,
             senderPubKey: myPubKey,
             recipientPubKey: contact.publicKey,
             encryptedBlob: encryptedBlob,
           );
-          messageSizeTracker.record(size);
 
           wsService.ackStream
               ?.firstWhere((id) => id == msg.messageId)
@@ -235,13 +239,12 @@ class ChatController extends AsyncNotifier<void> {
       );
 
       try {
-        final size = wsService.sendMessage(
+        wsService.sendMessage(
           messageId: messageId,
           senderPubKey: myPubKey,
           recipientPubKey: contact.publicKey,
           encryptedBlob: encryptedBase64Blob,
         );
-        ref.read(messageSizeTrackerProvider).record(size);
 
         wsService.ackStream
             ?.firstWhere((id) => id == messageId)
@@ -283,7 +286,6 @@ class ChatController extends AsyncNotifier<void> {
       final cryptoService = ref.read(cryptoServiceProvider);
       final wsService = ref.read(webSocketServiceProvider);
       final storageService = ref.read(secureStorageProvider);
-      final messageSizeTracker = ref.read(messageSizeTrackerProvider);
 
       if (keyState.activeSecretKey == null) {
         throw Exception("Secret key is null");
@@ -306,13 +308,12 @@ class ChatController extends AsyncNotifier<void> {
         theirPublicKeyHex: contact.publicKey,
       );
 
-      final size = wsService.sendMessage(
+      wsService.sendMessage(
         messageId: const Uuid().v4(),
         senderPubKey: myPubKey,
         recipientPubKey: contact.publicKey,
         encryptedBlob: encryptedBase64Blob,
       );
-      messageSizeTracker.record(size);
     } catch (e) {
       debugPrint("Profile sync failed: $e");
     }
@@ -357,13 +358,12 @@ class ChatController extends AsyncNotifier<void> {
         theirPublicKeyHex: contact.publicKey,
       );
 
-      final size = wsService.sendMessage(
+      wsService.sendMessage(
         messageId: const Uuid().v4(),
         senderPubKey: myPubKey,
         recipientPubKey: contact.publicKey,
         encryptedBlob: encryptedBlob,
       );
-      ref.read(messageSizeTrackerProvider).record(size);
     } catch (e) {
       debugPrint("Failed to notify read status: $e");
     }

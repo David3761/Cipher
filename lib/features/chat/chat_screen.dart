@@ -2,6 +2,7 @@ import 'package:chat/core/app_router.dart';
 import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/widgets/message_bubble.dart';
 import 'package:chat/core/widgets/send_button.dart';
+import 'package:chat/features/app_lock/app_lock_service.dart';
 import 'package:chat/features/chat/chat_controller.dart';
 import 'package:chat/features/utils/formatters.dart';
 import 'package:flutter/material.dart';
@@ -125,6 +126,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final messagesStream = ref.watch(chatStreamProvider(widget.contact.id));
+    // Messages behind the lock screen haven't been read, so receipts wait
+    // until the app is unlocked and this rebuilds.
+    final isCovered = ref.watch(
+      appLockProvider.select((lock) => lock.value?.shouldCover ?? false),
+    );
 
     ref.listen(chatControllerProvider(widget.contact.id), (previous, next) {
       if (next is AsyncError) {
@@ -164,9 +170,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       const Center(child: CircularProgressIndicator()),
                   error: (e, _) => Center(child: Text('Error: $e')),
                   data: (messages) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      _notifyMessagesRead(messages);
-                    });
+                    if (!isCovered) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        _notifyMessagesRead(messages);
+                      });
+                    }
 
                     if (messages.isEmpty) {
                       return Column(

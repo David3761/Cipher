@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:math';
+
 import 'package:chat/core/database/tables.dart';
 import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -45,6 +48,24 @@ class GroupRepository {
     await (_db.delete(
       _db.groupMessages,
     )..where((row) => row.groupId.equals(groupId))).go();
+    await (_db.delete(
+      _db.groupReadReceipts,
+    )..where((row) => row.groupId.equals(groupId))).go();
+  }
+
+  /// Returns the group's QR invite token, creating a random one on first
+  /// use.
+  Future<String> getOrCreateInviteToken(String groupId) async {
+    final existing = (await getGroupById(groupId))?.inviteToken;
+    if (existing != null) return existing;
+
+    final random = Random.secure();
+    final token = base64UrlEncode(
+      List<int>.generate(16, (_) => random.nextInt(256)),
+    );
+    await (_db.update(_db.groups)..where((row) => row.groupId.equals(groupId)))
+        .write(GroupsCompanion(inviteToken: Value(token)));
+    return token;
   }
 
   Future<void> addMember({

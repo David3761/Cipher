@@ -66,7 +66,10 @@ class KeyController extends Notifier<KeyState> {
   }
 
   Future<void> login(String publicKeyHex) async {
+    // Switching accounts replaces the key in memory, so wipe the old one.
+    state.activeSecretKey?.dispose();
     state = KeyState(isLoading: true);
+    SecureKey? secureKey;
 
     try {
       final crypto = ref.read(cryptoServiceProvider);
@@ -76,7 +79,7 @@ class KeyController extends Notifier<KeyState> {
       final nickname = await storage.getNickname(publicKeyHex);
 
       if (privateKey != null && privateKey.isNotEmpty) {
-        final SecureKey secureKey = crypto.createSecureKeyFromHex(privateKey);
+        secureKey = crypto.createSecureKeyFromHex(privateKey);
         await storage.setLastActiveAccount(publicKeyHex);
 
         state = KeyState(
@@ -90,6 +93,7 @@ class KeyController extends Notifier<KeyState> {
         throw Exception("Private key not found for this account.");
       }
     } catch (e) {
+      secureKey?.dispose();
       state = KeyState(
         isKeySetupComplete: false,
         isLoading: false,
@@ -99,6 +103,7 @@ class KeyController extends Notifier<KeyState> {
   }
 
   Future<void> generateAndSaveKey() async {
+    state.activeSecretKey?.dispose();
     state = KeyState(isLoading: true);
     KeyPair? keyPair;
 
@@ -114,16 +119,17 @@ class KeyController extends Notifier<KeyState> {
         privKeyHex = crypto.hexEncode(keyBytes);
       });
 
+      final nickname = "User${pubKeyHex.substring(0, 5)}";
       await storage.saveKeyPair(publicKey: pubKeyHex, privateKey: privKeyHex);
       await storage.setLastActiveAccount(pubKeyHex);
-      await storage.saveNickname(pubKeyHex, "User${pubKeyHex.substring(0, 5)}");
+      await storage.saveNickname(pubKeyHex, nickname);
 
       state = KeyState(
         isKeySetupComplete: true,
         isLoading: false,
         activeSecretKey: keyPair.secretKey,
         publicKeyHex: pubKeyHex,
-        nickname: 'New account',
+        nickname: nickname,
       );
     } catch (e) {
       //if an error occurs between creating the key and storing in state
@@ -136,39 +142,41 @@ class KeyController extends Notifier<KeyState> {
     }
   }
 
+  /// Restores an account from its X25519 secret key, in the same hex format
+  /// [generateAndSaveKey] stores. The public key is derived from the secret
+  /// key, so the imported identity matches the original one.
   Future<void> importAndSaveKey(String hexPrivateKey) async {
+    state.activeSecretKey?.dispose();
     state = KeyState(isLoading: true);
-    SecureKey? seedKey;
-    KeyPair? derivedKeyPair;
+    SecureKey? secretKey;
 
     try {
       final crypto = ref.read(cryptoServiceProvider);
       final storage = ref.read(secureStorageProvider);
+      final normalizedHex = hexPrivateKey.trim().toLowerCase();
 
-      seedKey = crypto.createSecureKeyFromHex(hexPrivateKey);
-      derivedKeyPair = crypto.importPrivateKey(seedKey);
-      final pubKeyHex = crypto.hexEncode(derivedKeyPair.publicKey);
+      secretKey = crypto.createSecureKeyFromHex(normalizedHex);
+      final pubKeyHex = crypto.hexEncode(crypto.derivePublicKey(secretKey));
+      final nickname = "User${pubKeyHex.substring(0, 5)}";
 
       await storage.saveKeyPair(
         publicKey: pubKeyHex,
-        privateKey: hexPrivateKey,
+        privateKey: normalizedHex,
       );
       await storage.setLastActiveAccount(pubKeyHex);
-      await storage.saveNickname(pubKeyHex, "User${pubKeyHex.substring(0, 5)}");
+      await storage.saveNickname(pubKeyHex, nickname);
 
       state = KeyState(
         isKeySetupComplete: true,
         isLoading: false,
-        activeSecretKey: seedKey,
+        activeSecretKey: secretKey,
         publicKeyHex: pubKeyHex,
-        nickname: 'New account',
+        nickname: nickname,
       );
     } catch (e) {
-      seedKey?.dispose();
+      secretKey?.dispose();
 
       state = KeyState(errorMessage: 'Invalid private key.', isLoading: false);
-    } finally {
-      derivedKeyPair?.secretKey.dispose();
     }
   }
 
@@ -211,16 +219,23 @@ class KeyController extends Notifier<KeyState> {
     try {
       await ref.read(secureStorageProvider).wipeAccountData(publicKey);
 
-      final dbFolder = await getApplicationCacheDirectory();
-      final file = File(p.join(dbFolder.path, 'secure_chat_$publicKey.sqlite'));
-      if (await file.exists()) {
-        await file.delete();
-      }
-
       if (isDeletingActiveAccount) {
+        // Logging out first closes the account's database before its file
+        // is deleted.
         state.activeSecretKey?.dispose();
         state = KeyState(isLoading: false, isKeySetupComplete: false);
-      } else {
+      }
+
+      final dbFolder = await getApplicationDocumentsDirectory();
+      final dbPath = p.join(dbFolder.path, 'secure_chat_$publicKey.sqlite');
+      for (final suffix in ['', '-journal', '-wal', '-shm']) {
+        final file = File('$dbPath$suffix');
+        if (await file.exists()) {
+          await file.delete();
+        }
+      }
+
+      if (!isDeletingActiveAccount) {
         state = KeyState(
           isKeySetupComplete: true,
           isLoading: false,

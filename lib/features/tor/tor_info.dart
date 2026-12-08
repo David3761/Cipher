@@ -57,7 +57,7 @@ void showTorInfo(BuildContext context) {
           ),
           const SizedBox(height: 16),
           Text(
-            'When enabled, all traffic is routed through the Tor network, hiding your IP address from the server and any network observer.',
+            'When enabled, all traffic is routed through the Tor network, hiding your IP address from the server and any network observer. If Tor can\'t connect, the app stays offline rather than connecting without it.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 12),

@@ -5,6 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
+/// The notice shown when accepting a contact request fails because the app
+/// is offline.
+const acceptFailedSnackBar = SnackBar(
+  content: Text(
+    "Couldn't reach the server. Accept the request again when you're online.",
+  ),
+);
+
 class ContactRequestModal extends ConsumerWidget {
   final Contact contact;
   const ContactRequestModal({super.key, required this.contact});
@@ -61,8 +69,12 @@ class ContactRequestModal extends ConsumerWidget {
             width: double.infinity,
             child: ElevatedButton(
               onPressed: () async {
+                final messenger = ScaffoldMessenger.of(context);
                 Navigator.pop(context);
-                await controller.accept(contact);
+                final isSent = await controller.accept(contact);
+                if (!isSent) {
+                  messenger.showSnackBar(acceptFailedSnackBar);
+                }
               },
               child: const Text('Accept'),
             ),

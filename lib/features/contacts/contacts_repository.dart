@@ -45,8 +45,15 @@ class ContactsRepository {
         );
   }
 
+  /// Deletes the contact together with its message history, which
+  /// references the contact and would otherwise block the delete.
   Future<void> deleteContact(int id) async {
-    await (_db.delete(_db.contacts)..where((row) => row.id.equals(id))).go();
+    await _db.transaction(() async {
+      await (_db.delete(
+        _db.messages,
+      )..where((row) => row.contactId.equals(id))).go();
+      await (_db.delete(_db.contacts)..where((row) => row.id.equals(id))).go();
+    });
   }
 
   Future<Contact?> getContactByPublicKey(String publicKey) async {

@@ -5,10 +5,12 @@ import 'package:chat/core/app_router.dart';
 import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/network/connection_controller.dart';
 import 'package:chat/core/providers.dart';
+import 'package:chat/core/security/crypto_service.dart';
 import 'package:chat/core/theme/theme.dart';
 import 'package:chat/core/widgets/contact_list_item.dart';
 import 'package:chat/core/widgets/group_list_item.dart';
 import 'package:chat/features/contacts/new_chat_bottomsheet.dart';
+import 'package:chat/features/groups/group_controller.dart';
 import 'package:chat/features/groups/group_repository.dart';
 import 'package:chat/features/key_management/key_controller.dart';
 import 'package:flutter/material.dart' hide ConnectionState;
@@ -29,6 +31,11 @@ class ContactsListScreen extends ConsumerStatefulWidget {
 }
 
 class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
+  /// The notice shown when an action needs the relay but the app is offline.
+  static const _offlineSnackBar = SnackBar(
+    content: Text("Couldn't reach the server. Try again when you're online."),
+  );
+
   final TextEditingController _searchbarController = TextEditingController();
   String _searchQuery = '';
   Timer? _debounce;
@@ -69,7 +76,7 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Delete Contact?'),
         content: Text(
-          'Are you sure you want to remove ${contact.alias}? This will not delete your message history, but you will need their public key to message them again.',
+          'Are you sure you want to remove ${contact.alias}? Your message history with them will also be deleted, and you will need their public key to message them again.',
         ),
         actions: [
           TextButton(
@@ -119,6 +126,20 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
     if (confirm == true) {
       final groupRepo = ref.read(groupRepositoryProvider);
       if (groupRepo == null) throw Exception('Database not ready.');
+
+      // Tell the other members first, or they keep encrypting to this
+      // device.
+      final keyState = ref.read(keyControllerProvider);
+      final myPubKey = keyState.publicKeyHex;
+      if (myPubKey != null) {
+        await ref
+            .read(groupChatControllerProvider(group.groupId).notifier)
+            .sendGroupUpdate({
+              'update_type': 'member_left',
+              'pub_key': myPubKey,
+              'alias': keyState.nickname ?? myPubKey.substring(0, 8),
+            });
+      }
       await groupRepo.deleteGroup(group.groupId);
     }
   }
@@ -132,9 +153,17 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
       await _handleGroupInviteQr(value);
       return;
     }
-    final pubKey = value;
+    final pubKey = value.trim().toLowerCase();
+    if (!CryptoService.isPublicKeyHex(pubKey)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('That is not a Cipher QR code.')),
+      );
+      return;
+    }
 
     final keyState = ref.read(keyControllerProvider);
+    final secretKey = keyState.activeSecretKey;
+    if (secretKey == null) return;
     if (keyState.publicKeyHex == pubKey) {
       ScaffoldMessenger.of(
         context,
@@ -163,6 +192,13 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
     final myPubKey = await storageService.getLastActiveAccount();
     if (myPubKey == null) return;
 
+    if (!wsService.isConnected) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(_offlineSnackBar);
+      }
+      return;
+    }
+
     final myNickname = keyState.nickname ?? 'User${myPubKey.substring(0, 5)}';
     final defaultSeconds = await storageService.getDefaultDisappearingSeconds(
       myPubKey,
@@ -183,7 +219,7 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
         'nickname': myNickname,
         'qr_initiated': true,
       }),
-      mySecretKey: keyState.activeSecretKey!,
+      mySecretKey: secretKey,
       theirPublicKeyHex: pubKey,
     );
 
@@ -203,14 +239,20 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
       final groupId = data['group_id'] as String?;
       final adminPubKey = data['admin'] as String?;
       final groupName = data['name'] as String?;
-      if (groupId == null || adminPubKey == null) return;
+      final token = data['token'] as String?;
+      if (groupId == null ||
+          adminPubKey == null ||
+          token == null ||
+          !CryptoService.isPublicKeyHex(adminPubKey)) {
+        return;
+      }
 
       final keyState = ref.read(keyControllerProvider);
-      if (keyState.activeSecretKey == null) return;
+      final secretKey = keyState.activeSecretKey;
+      if (secretKey == null) return;
 
-      final myPubKey = await ref
-          .read(secureStorageProvider)
-          .getLastActiveAccount();
+      final storageService = ref.read(secureStorageProvider);
+      final myPubKey = await storageService.getLastActiveAccount();
       if (myPubKey == null) return;
 
       if (myPubKey == adminPubKey) {
@@ -225,15 +267,26 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
       final cryptoService = ref.read(cryptoServiceProvider);
       final wsService = ref.read(webSocketServiceProvider);
 
+      if (!wsService.isConnected) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(_offlineSnackBar);
+        }
+        return;
+      }
+
       final blob = cryptoService.encryptMessage(
         plainText: jsonEncode({
           'type': 'group_join_request',
           'group_id': groupId,
           'name': groupName,
+          'token': token,
+          'nickname': keyState.nickname,
         }),
-        mySecretKey: keyState.activeSecretKey!,
+        mySecretKey: secretKey,
         theirPublicKeyHex: adminPubKey,
       );
+
+      await storageService.addPendingGroupJoin(myPubKey, groupId, adminPubKey);
 
       wsService.sendMessage(
         messageId: const Uuid().v4(),
@@ -261,14 +314,19 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
     final contactsAsyncValue = ref.watch(contactsStreamProvider);
     final groupsAsyncValue = ref.watch(groupsStreamProvider);
     final connectionState = ref.watch(connectionControllerProvider);
+    final connectionBanner = switch (connectionState) {
+      ConnectionState.connected => null,
+      ConnectionState.connecting => 'Connecting...',
+      ConnectionState.waitingForTor => 'Waiting for Tor...',
+      ConnectionState.disconnected ||
+      ConnectionState.error => 'You are offline',
+    };
 
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       body: Column(
         children: [
-          if (connectionState == ConnectionState.disconnected ||
-              connectionState == ConnectionState.error ||
-              connectionState == ConnectionState.connecting)
+          if (connectionBanner != null) ...[
             Material(
               color: AppColors.onSecondaryBackground,
               child: SafeArea(
@@ -278,10 +336,7 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
                   padding: const EdgeInsets.symmetric(vertical: 6.0),
                   alignment: Alignment.center,
                   child: Text(
-                    connectionState == ConnectionState.error ||
-                            connectionState == ConnectionState.disconnected
-                        ? 'You are offline'
-                        : 'Connecting...',
+                    connectionBanner,
                     style: const TextStyle(
                       color: AppColors.white,
                       fontSize: 12,
@@ -291,6 +346,7 @@ class _ContactsListScreenState extends ConsumerState<ContactsListScreen> {
                 ),
               ),
             ),
+          ],
           Expanded(
             child: CustomScrollView(
               physics: const BouncingScrollPhysics(

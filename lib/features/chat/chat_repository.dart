@@ -93,6 +93,28 @@ class MessagesRepository {
     );
   }
 
+  /// Marks this user's messages to [contactId] as read. Scoping to the
+  /// contact means a read receipt can't change messages in other chats.
+  Future<void> markOutgoingAsRead(
+    int contactId,
+    List<String> messageIds,
+    DateTime readAt,
+  ) async {
+    if (messageIds.isEmpty) return;
+    await (_db.update(_db.messages)..where(
+          (row) =>
+              row.contactId.equals(contactId) &
+              row.isFromMe.equals(true) &
+              row.messageId.isIn(messageIds),
+        ))
+        .write(
+          MessagesCompanion(
+            status: const Value(MessageStatus.read),
+            readAt: Value(readAt),
+          ),
+        );
+  }
+
   Future<void> deleteMessagesOlderThan(int contactId, DateTime cutoff) async {
     await (_db.delete(_db.messages)..where(
           (row) =>

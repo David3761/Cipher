@@ -30,7 +30,7 @@ class TorBootstrappingDialog extends ConsumerWidget {
             const SizedBox(height: 8),
             Text(
               isError
-                  ? 'Falling back to direct connection'
+                  ? 'You will stay offline until Tor connects. Retrying automatically.'
                   : 'This may take up to 60 seconds while the Tor circuit is established.',
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium!.copyWith(

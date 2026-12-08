@@ -161,15 +161,15 @@ class GroupHeaderDelegate extends SliverPersistentHeaderDelegate {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      icon: const FaIcon(
-                        FontAwesomeIcons.qrcode,
-                        color: AppColors.title,
-                        size: 20,
+                    if (isAdmin) ...[
+                      IconButton(
+                        icon: const FaIcon(
+                          FontAwesomeIcons.qrcode,
+                          color: AppColors.title,
+                          size: 20,
+                        ),
+                        onPressed: onQr,
                       ),
-                      onPressed: onQr,
-                    ),
-                    if (isAdmin)
                       IconButton(
                         icon: const FaIcon(
                           FontAwesomeIcons.pen,
@@ -178,6 +178,7 @@ class GroupHeaderDelegate extends SliverPersistentHeaderDelegate {
                         ),
                         onPressed: onEdit,
                       ),
+                    ],
                   ],
                 ),
               ),

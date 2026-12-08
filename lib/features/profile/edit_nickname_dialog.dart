@@ -25,6 +25,7 @@ Future<void> showEditNicknameDialog(
                 controller: controller,
                 placeholder: 'Enter new name',
                 autofocus: true,
+                maxLength: 50,
                 textCapitalization: TextCapitalization.words,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -35,6 +36,7 @@ Future<void> showEditNicknameDialog(
                 controller: controller,
                 decoration: const InputDecoration(hintText: 'Enter new name'),
                 autofocus: true,
+                maxLength: 50,
                 textCapitalization: TextCapitalization.words,
               ),
         actions: [

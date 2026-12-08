@@ -7,10 +7,11 @@ import 'package:chat/features/app_lock/app_lock_service.dart';
 import 'package:chat/features/contacts/contact_request_controller.dart';
 import 'package:chat/features/contacts/contact_request_modal.dart';
 import 'package:chat/features/disappearing_messages/disappearing_service.dart';
-import 'package:chat/features/key_management/key_controller.dart';
+import 'package:chat/features/mask_traffic/mask_traffic_provider.dart';
 import 'package:chat/features/mask_traffic/traffic_masking_service.dart';
 import 'package:chat/features/tor/tor_bootstrapping_dialog.dart';
 import 'package:chat/features/tor/tor_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -18,6 +19,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Release builds keep debugPrint output in the device log, where other
+  // tools can read it; silence it so no message metadata ends up there.
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
+
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
 
   await dotenv.load(fileName: '.env');
@@ -46,19 +54,28 @@ class _AppEntryState extends ConsumerState<AppEntry>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(disappearingMessagesServiceProvider).start();
-
-      final pubKey = ref.read(keyControllerProvider).publicKeyHex;
-      if (pubKey != null) {
-        final enabled = await ref
-            .read(secureStorageProvider)
-            .getMaskTrafficEnabled(pubKey);
-        if (enabled) {
-          ref.read(trafficMaskingServiceProvider).start();
-        }
-      }
     });
+
+    // Cover traffic follows the active account's setting, including after
+    // a restart or an account switch.
+    ref.listenManual(maskTrafficProvider, (_, next) {
+      final service = ref.read(trafficMaskingServiceProvider);
+      if (next.value ?? false) {
+        service.start();
+      } else {
+        service.stop();
+      }
+    }, fireImmediately: true);
+
+    // Purge expired messages as soon as an account's database opens rather
+    // than waiting for the next periodic sweep.
+    ref.listenManual(chatRepositoryProvider, (_, repository) {
+      if (repository != null) {
+        ref.read(disappearingMessagesServiceProvider).purgeNow();
+      }
+    }, fireImmediately: true);
   }
 
   @override
@@ -69,14 +86,15 @@ class _AppEntryState extends ConsumerState<AppEntry>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState lifecycleState) {
+    final appLock = ref.read(appLockProvider.notifier);
     switch (lifecycleState) {
-      case AppLifecycleState.paused:
-        ref.read(appLockProvider.notifier).onAppBackgrounded();
-        break;
+      case AppLifecycleState.inactive:
+        appLock.onAppInactive();
+      case AppLifecycleState.hidden || AppLifecycleState.paused:
+        appLock.onAppBackgrounded();
       case AppLifecycleState.resumed:
-        ref.read(appLockProvider.notifier).onAppResumed();
-        break;
-      default:
+        appLock.onAppResumed();
+      case AppLifecycleState.detached:
         break;
     }
   }
@@ -130,21 +148,63 @@ class _AppEntryState extends ConsumerState<AppEntry>
       navigatorKey: AppRouter.navigatorKey,
       builder: (context, child) {
         final lockAsync = ref.watch(appLockProvider);
+        final lockState = lockAsync.value;
 
-        final shouldHide = lockAsync.when(
-          loading: () => false,
-          error: (_, _) => false,
-          data: (state) => state.isLocked && state.isEnabled,
-        );
+        // Fail closed: while the lock state is loading or unreadable, cover
+        // the app unless the lock is known to be off.
+        final isUnknown = lockAsync.isLoading || lockAsync.hasError;
+        final shouldCover = isUnknown
+            ? lockState?.isEnabled ?? true
+            : lockState?.shouldCover ?? false;
+        final canUnlock =
+            lockAsync.hasError ||
+            (!isUnknown && (lockState?.isLocked ?? false));
 
         return Stack(
           children: [
-            child!,
-            if (shouldHide)
-              const Material(color: Colors.black, child: SizedBox.expand()),
+            if (child != null) ...[
+              ExcludeSemantics(excluding: shouldCover, child: child),
+            ],
+            if (shouldCover) ...[
+              _LockCover(
+                onUnlock: canUnlock
+                    ? ref.read(appLockProvider.notifier).authenticate
+                    : null,
+              ),
+            ],
           ],
         );
       },
+    );
+  }
+}
+
+/// A widget that hides the app's content while it is locked or in the
+/// background.
+class _LockCover extends StatelessWidget {
+  /// Creates a [_LockCover].
+  const _LockCover({this.onUnlock});
+
+  /// Called when the user asks to unlock. When `null`, no button is shown.
+  final VoidCallback? onUnlock;
+
+  @override
+  Widget build(BuildContext context) {
+    final unlock = onUnlock;
+    return Material(
+      color: Theme.of(context).scaffoldBackgroundColor,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.lock_outline, size: 48),
+            if (unlock != null) ...[
+              const SizedBox(height: 16),
+              FilledButton(onPressed: unlock, child: const Text('Unlock')),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

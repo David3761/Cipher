@@ -21,6 +21,22 @@ class SecureStorageService {
   String _defaultDisappearingId(String publicKey) =>
       '${publicKey}_default_disappearing_seconds';
 
+  /// The storage key of the account's traffic masking flag.
+  String _maskTrafficId(String publicKey) => '${publicKey}_mask_traffic';
+
+  /// The storage key of the account's Tor flag.
+  String _torEnabledId(String publicKey) => '${publicKey}_tor_enabled';
+
+  /// The storage key of the account's app lock flag.
+  String _appLockEnabledId(String publicKey) => '${publicKey}_app_lock_enabled';
+
+  /// The storage key of the account's app lock timeout.
+  String _appLockTimeoutId(String publicKey) => '${publicKey}_app_lock_timeout';
+
+  /// The storage key of the account's unanswered QR group join requests.
+  String _pendingGroupJoinsId(String publicKey) =>
+      '${publicKey}_pending_group_joins';
+
   Future<List<String>> getKnownAccounts() async {
     final str = await _storage.read(key: _knownAccountsKey);
     if (str == null) return [];
@@ -72,6 +88,7 @@ class SecureStorageService {
       final random = Random.secure();
       final keyBytes = List<int>.generate(32, (_) => random.nextInt(256));
       dbKey = base64UrlEncode(keyBytes);
+      keyBytes.fillRange(0, keyBytes.length, 0);
 
       await _storage.write(key: targetKey, value: dbKey);
     }
@@ -99,50 +116,83 @@ class SecureStorageService {
 
   Future<void> setMaskTrafficEnabled(String publicKey, bool enabled) async {
     await _storage.write(
-      key: '${publicKey}_mask_traffic',
+      key: _maskTrafficId(publicKey),
       value: enabled.toString(),
     );
   }
 
   Future<bool> getMaskTrafficEnabled(String publicKey) async {
-    final value = await _storage.read(key: '${publicKey}_mask_traffic');
+    final value = await _storage.read(key: _maskTrafficId(publicKey));
     return value == 'true';
   }
 
   Future<void> setTorEnabled(String publicKey, bool enabled) async {
     await _storage.write(
-      key: '${publicKey}_tor_enabled',
+      key: _torEnabledId(publicKey),
       value: enabled.toString(),
     );
   }
 
   Future<bool> getTorEnabled(String publicKey) async {
-    final value = await _storage.read(key: '${publicKey}_tor_enabled');
+    final value = await _storage.read(key: _torEnabledId(publicKey));
     return value == 'true';
   }
 
   Future<void> setAppLockEnabled(String publicKey, bool enabled) async {
     await _storage.write(
-      key: '${publicKey}_app_lock_enabled',
+      key: _appLockEnabledId(publicKey),
       value: enabled.toString(),
     );
   }
 
   Future<bool> getAppLockEnabled(String publicKey) async {
-    final value = await _storage.read(key: '${publicKey}_app_lock_enabled');
+    final value = await _storage.read(key: _appLockEnabledId(publicKey));
     return value == 'true';
   }
 
   Future<void> setAppLockTimeout(String publicKey, int seconds) async {
     await _storage.write(
-      key: '${publicKey}_app_lock_timeout',
+      key: _appLockTimeoutId(publicKey),
       value: seconds.toString(),
     );
   }
 
   Future<int> getAppLockTimeout(String publicKey) async {
-    final value = await _storage.read(key: '${publicKey}_app_lock_timeout');
+    final value = await _storage.read(key: _appLockTimeoutId(publicKey));
     return int.tryParse(value ?? '') ?? 60;
+  }
+
+  /// Returns the admin each unanswered QR join request was sent to, keyed by
+  /// group ID.
+  Future<Map<String, String>> getPendingGroupJoins(String publicKey) async {
+    final value = await _storage.read(key: _pendingGroupJoinsId(publicKey));
+    if (value == null) return {};
+    return Map<String, String>.from(jsonDecode(value) as Map);
+  }
+
+  /// Records that a join request for [groupId] was sent to [adminPubKey], so
+  /// that admin's invite can be accepted even if they aren't a contact.
+  Future<void> addPendingGroupJoin(
+    String publicKey,
+    String groupId,
+    String adminPubKey,
+  ) async {
+    final joins = await getPendingGroupJoins(publicKey);
+    joins[groupId] = adminPubKey;
+    await _storage.write(
+      key: _pendingGroupJoinsId(publicKey),
+      value: jsonEncode(joins),
+    );
+  }
+
+  /// Forgets the join request for [groupId] once its invite has arrived.
+  Future<void> removePendingGroupJoin(String publicKey, String groupId) async {
+    final joins = await getPendingGroupJoins(publicKey);
+    if (joins.remove(groupId) == null) return;
+    await _storage.write(
+      key: _pendingGroupJoinsId(publicKey),
+      value: jsonEncode(joins),
+    );
   }
 
   Future<void> wipeAccountData(String publicKey) async {
@@ -150,6 +200,11 @@ class SecureStorageService {
     await _storage.delete(key: _dbKeyId(publicKey));
     await _storage.delete(key: _nicknameId(publicKey));
     await _storage.delete(key: _defaultDisappearingId(publicKey));
+    await _storage.delete(key: _maskTrafficId(publicKey));
+    await _storage.delete(key: _torEnabledId(publicKey));
+    await _storage.delete(key: _appLockEnabledId(publicKey));
+    await _storage.delete(key: _appLockTimeoutId(publicKey));
+    await _storage.delete(key: _pendingGroupJoinsId(publicKey));
 
     final accounts = await getKnownAccounts();
     accounts.remove(publicKey);

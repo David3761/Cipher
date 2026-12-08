@@ -4,6 +4,10 @@
 <dict>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Used to unlock the app</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Used to scan contact QR codes and take profile pictures</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Used to choose a profile picture</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

@@ -4,14 +4,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class DisappearingMessagesService {
+  /// How often expired messages are swept while the app runs. Short enough
+  /// that a message outlives its timer by well under a minute.
+  static const _sweepInterval = Duration(seconds: 30);
+
   Timer? _timer;
   final Ref _ref;
 
   DisappearingMessagesService(this._ref);
 
   Future<void> start() async {
-    await _purge();
-    _timer = Timer.periodic(const Duration(minutes: 5), (_) => _purge());
+    _timer?.cancel();
+    _timer = Timer.periodic(_sweepInterval, (_) => purgeNow());
+    await purgeNow();
   }
 
   void stop() {
@@ -19,13 +24,13 @@ class DisappearingMessagesService {
     _timer = null;
   }
 
-  Future<void> _purge() async {
+  /// Deletes the active account's messages whose contact timer has expired.
+  /// Does nothing while no account database is open.
+  Future<void> purgeNow() async {
     try {
       final contactsRepo = _ref.read(contactsRepositoryProvider);
       final messagesRepo = _ref.read(chatRepositoryProvider);
-      if (contactsRepo == null || messagesRepo == null) {
-        throw Exception('Database not ready');
-      }
+      if (contactsRepo == null || messagesRepo == null) return;
 
       final contacts = await contactsRepo.getContactsWithDisappearing();
 
@@ -35,9 +40,6 @@ class DisappearingMessagesService {
 
         final cutoff = DateTime.now().subtract(Duration(seconds: seconds));
         await messagesRepo.deleteMessagesOlderThan(contact.id, cutoff);
-        debugPrint(
-          'Purged messages older than ${Duration(seconds: seconds)} for ${contact.alias}',
-        );
       }
     } catch (e) {
       debugPrint('Disappearing messages purge failed: $e');

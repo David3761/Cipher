@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:uuid/uuid.dart';
 
 import 'package:chat/core/database/app_database.dart';
 import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/network/incoming_message_handler.dart';
+import 'package:chat/core/security/crypto_service.dart';
 import 'package:chat/features/groups/group_repository.dart';
+import 'package:chat/features/profile/profile_picture_controller.dart';
 import 'package:chat/features/tor/tor_service.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -14,18 +17,57 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/key_management/key_controller.dart';
 import '../providers.dart';
 
-enum ConnectionState { disconnected, connecting, connected, error }
+enum ConnectionState {
+  disconnected,
+  connecting,
+  connected,
+  error,
+
+  /// Tor is enabled for the account but not ready, so the app stays offline
+  /// instead of connecting directly.
+  waitingForTor,
+}
 
 class ConnectionController extends Notifier<ConnectionState> {
+  /// The longest wait between reconnection attempts.
+  static const _maxReconnectDelay = Duration(seconds: 60);
+
+  /// The group updates only a group admin may send.
+  static const _adminOnlyUpdates = {
+    'rename',
+    'member_added',
+    'member_removed',
+    'profile_pic',
+  };
+
   StreamSubscription<Map<String, dynamic>>? _messageSubscription;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   Future<void> _processingChain = Future.value();
 
+  /// The queue of connection attempts, which run one at a time.
+  Future<void> _connectionChain = Future.value();
+
+  /// Identifies the current build, so work started for a previous account
+  /// can tell it is stale.
+  var _generation = 0;
+
+  /// The pending reconnection attempt, if any.
+  Timer? _reconnectTimer;
+
+  /// The number of consecutive failed connection attempts.
+  var _failedAttempts = 0;
+
+  /// The random source for reconnection jitter.
+  final _random = Random();
+
   @override
   ConnectionState build() {
     final wsService = ref.read(webSocketServiceProvider);
+    final generation = ++_generation;
+    _failedAttempts = 0;
 
     ref.onDispose(() {
+      _reconnectTimer?.cancel();
       _messageSubscription?.cancel();
       _connectivitySubscription?.cancel();
       wsService.disconnect();
@@ -36,11 +78,9 @@ class ConnectionController extends Notifier<ConnectionState> {
     );
 
     if (activeKey != null) {
-      Future.microtask(() async {
-        await _waitForRepository(activeKey);
-        await _connect(activeKey);
-        _setupMessageListener();
-        _setupConnectivityListener(activeKey);
+      Future.microtask(() {
+        _setupConnectivityListener(activeKey, generation);
+        _enqueueConnect(activeKey, generation);
       });
       return ConnectionState.connecting;
     } else {
@@ -53,7 +93,7 @@ class ConnectionController extends Notifier<ConnectionState> {
     }
   }
 
-  Future<void> _waitForRepository(String publicKey) async {
+  Future<void> _waitForRepository() async {
     const maxWait = Duration(seconds: 5);
     const interval = Duration(milliseconds: 100);
     final deadline = DateTime.now().add(maxWait);
@@ -65,50 +105,113 @@ class ConnectionController extends Notifier<ConnectionState> {
     }
   }
 
-  void _setupConnectivityListener(String pubKey) {
+  void _setupConnectivityListener(String pubKey, int generation) {
     _connectivitySubscription?.cancel();
 
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
       results,
-    ) async {
+    ) {
       final hasConnection = results.any((r) => r != ConnectivityResult.none);
 
-      if (hasConnection && state != ConnectionState.connecting && state != ConnectionState.connected) {
-        await _waitForRepository(pubKey);
-        await _connect(pubKey);
-        _setupMessageListener();
+      if (hasConnection && !ref.read(webSocketServiceProvider).isConnected) {
+        _failedAttempts = 0;
+        _enqueueConnect(pubKey, generation);
       } else if (!hasConnection) {
         state = ConnectionState.disconnected;
       }
     });
   }
 
-  Future<void> _connect(String pubKey) async {
-    final wsService = ref.read(webSocketServiceProvider);
-    final torNotifier = ref.read(torProvider.notifier);
-    final keyState = ref.read(keyControllerProvider);
-    final cryptoService = ref.read(cryptoServiceProvider);
+  /// Queues a connection attempt behind any attempt already running, so two
+  /// attempts never share the socket.
+  void _enqueueConnect(String pubKey, int generation) {
+    _connectionChain = _connectionChain
+        .then((_) => _connect(pubKey, generation))
+        .catchError((Object e) => debugPrint('Connection attempt failed: $e'));
+  }
 
+  Future<void> _connect(String pubKey, int generation) async {
+    final wsService = ref.read(webSocketServiceProvider);
+    if (generation != _generation || wsService.isConnected) return;
+
+    _reconnectTimer?.cancel();
     state = ConnectionState.connecting;
 
+    await _waitForRepository();
+    if (generation != _generation) return;
+
+    final torEnabled =
+        torAvailable &&
+        await ref.read(secureStorageProvider).getTorEnabled(pubKey);
+    final torNotifier = ref.read(torProvider.notifier);
+    int? torPort;
+    if (torEnabled) {
+      await torNotifier.ensureStarted();
+      final port = torNotifier.port;
+      if (!torNotifier.isReady || port <= 0) {
+        if (generation == _generation) {
+          state = ConnectionState.waitingForTor;
+          _scheduleReconnect(pubKey, generation);
+        }
+        return;
+      }
+      torPort = port;
+    } else {
+      await torNotifier.stop();
+    }
+    if (generation != _generation) return;
+
+    final cryptoService = ref.read(cryptoServiceProvider);
     try {
-      final torPort = torNotifier.isReady ? torNotifier.port : null;
       await wsService.connect(
         pubKey,
         torProxyPort: torPort,
-        solveChallenge: (sealed, nonce, serverEphPub) async =>
-            cryptoService.decryptChallenge(
-              sealed: sealed,
-              nonce: nonce,
-              theirPublicKey: serverEphPub,
-              mySecretKey: keyState.activeSecretKey!,
-            ),
+        solveChallenge: (ephemeralPublicKey, challenge) {
+          final secretKey = ref.read(keyControllerProvider).activeSecretKey;
+          if (secretKey == null) {
+            throw StateError('Private key not loaded in memory.');
+          }
+          return cryptoService.computeAuthProof(
+            serverEphemeralPublicKey: ephemeralPublicKey,
+            challenge: challenge,
+            myPublicKeyHex: pubKey,
+            mySecretKey: secretKey,
+          );
+        },
       );
-      state = ConnectionState.connected;
-      ref.read(chatRepositoryProvider)?.dropExpiredPendingMessages();
     } catch (e) {
-      state = ConnectionState.error;
+      if (generation == _generation) {
+        state = ConnectionState.error;
+        _scheduleReconnect(pubKey, generation);
+      }
+      return;
     }
+
+    if (generation != _generation) {
+      wsService.disconnect();
+      return;
+    }
+
+    _failedAttempts = 0;
+    state = ConnectionState.connected;
+    _setupMessageListener(pubKey, generation);
+    ref.read(chatRepositoryProvider)?.dropExpiredPendingMessages();
+  }
+
+  /// Retries after an exponentially growing, jittered delay capped at
+  /// [_maxReconnectDelay], so an outage doesn't hammer the relay's per-IP
+  /// rate limit.
+  void _scheduleReconnect(String pubKey, int generation) {
+    _reconnectTimer?.cancel();
+    final exponent = min(_failedAttempts, 5);
+    _failedAttempts++;
+    final backoff = Duration(seconds: 3 * (1 << exponent));
+    final delay = backoff > _maxReconnectDelay ? _maxReconnectDelay : backoff;
+    final jitter = Duration(milliseconds: _random.nextInt(1000));
+    _reconnectTimer = Timer(
+      delay + jitter,
+      () => _enqueueConnect(pubKey, generation),
+    );
   }
 
   void _disconnect() {
@@ -124,109 +227,98 @@ class ConnectionController extends Notifier<ConnectionState> {
     state = ConnectionState.disconnected;
   }
 
-  void _setupMessageListener() {
+  void _setupMessageListener(String pubKey, int generation) {
     final wsService = ref.read(webSocketServiceProvider);
 
     _messageSubscription?.cancel();
 
     _messageSubscription = wsService.incomingMessages?.listen(
       (payload) {
-        if (payload['type'] == 'message') {
-          final groupId = payload['group_id'] as String?;
-          _processingChain = _processingChain
-              .then((_) {
-                if (groupId != null && groupId.isNotEmpty) {
-                  return _processIncomingGroupMessage(payload, groupId);
-                } else {
-                  return _processIncomingMessage(payload);
-                }
-              })
-              .catchError((e) {
-                debugPrint('Message processing error: $e');
-              });
-        }
+        if (payload['type'] != 'message') return;
+        _processingChain = _processingChain
+            .then((_) => _processIncoming(payload))
+            .catchError((Object e) {
+              debugPrint('Message processing error: $e');
+            });
       },
-      onError: (e) {
-        debugPrint('WebSocket Stream Error; $e');
-        state = ConnectionState.error;
+      onError: (Object e) {
+        debugPrint('WebSocket stream error: $e');
+        if (generation == _generation) state = ConnectionState.error;
       },
       onDone: () {
-        debugPrint('WebSocket Stream Closed');
-
+        if (generation != _generation) return;
         state = ConnectionState.disconnected;
-
-        final activeKey = ref.read(keyControllerProvider).publicKeyHex;
-        if (activeKey != null) {
-          Future.delayed(const Duration(seconds: 3), () {
-            if (ref.read(keyControllerProvider).publicKeyHex != null) {
-              Future.microtask(() async {
-                await _waitForRepository(activeKey);
-                await _connect(activeKey);
-                _setupMessageListener();
-                _setupConnectivityListener(activeKey);
-              });
-            }
-          });
-        }
+        _scheduleReconnect(pubKey, generation);
       },
     );
   }
 
+  /// Processes one relayed frame and, if it came from the offline queue,
+  /// tells the relay it can delete its copy.
+  Future<void> _processIncoming(Map<String, dynamic> payload) async {
+    final groupId = payload['group_id'];
+    try {
+      if (groupId is String && groupId.isNotEmpty) {
+        await _processIncomingGroupMessage(payload, groupId);
+      } else {
+        await _processIncomingMessage(payload);
+      }
+    } finally {
+      final messageId = payload['message_id'];
+      if (payload['queued'] == true && messageId is String) {
+        ref.read(webSocketServiceProvider).acknowledgeQueued(messageId);
+      }
+    }
+  }
+
   Future<void> _processIncomingMessage(Map<String, dynamic> payload) async {
-    final senderPubKey = payload['sender_pub_key'] as String;
-    final encryptedBlob = payload['encrypted_blob'] as String;
-    final messageId = payload['message_id'] as String;
+    final senderPubKey = payload['sender_pub_key'];
+    final encryptedBlob = payload['encrypted_blob'];
+    final messageId = payload['message_id'];
+    if (senderPubKey is! String ||
+        encryptedBlob is! String ||
+        messageId is! String) {
+      return;
+    }
 
     final keyState = ref.read(keyControllerProvider);
-    if (keyState.activeSecretKey == null) return;
-    if (senderPubKey == keyState.publicKeyHex) return;
+    final secretKey = keyState.activeSecretKey;
+    if (secretKey == null || senderPubKey == keyState.publicKeyHex) return;
 
     try {
       final contactsRepo = ref.read(contactsRepositoryProvider);
       if (contactsRepo == null) return;
 
-      Contact? contact = await contactsRepo.getContactByPublicKey(senderPubKey);
-
+      final contact = await contactsRepo.getContactByPublicKey(senderPubKey);
       if (contact?.status == ContactStatus.blocked) return;
 
-      if (contact == null) {
-        final shortKey =
-            '${senderPubKey.substring(0, 4)}...${senderPubKey.substring(senderPubKey.length - 4)}';
-        final defaultSeconds = await ref
-            .read(secureStorageProvider)
-            .getDefaultDisappearingSeconds(keyState.publicKeyHex!);
+      // Decrypt before anything is stored: a frame that doesn't open with
+      // the claimed sender's key never creates a contact or a message.
+      final plaintext = ref
+          .read(cryptoServiceProvider)
+          .decryptMessage(
+            encryptedBase64: encryptedBlob,
+            mySecretKey: secretKey,
+            theirPublicKeyHex: senderPubKey,
+          );
 
-        await contactsRepo.addContact(
-          alias: 'Unknown ($shortKey)',
-          publicKey: senderPubKey,
-          disappearingAfterSeconds: defaultSeconds,
-          status: ContactStatus.pendingIn,
-        );
-        contact = await contactsRepo.getContactByPublicKey(senderPubKey);
+      Object? decoded;
+      try {
+        decoded = jsonDecode(plaintext);
+      } on FormatException {
+        decoded = null;
       }
 
-      if (contact == null) throw Exception("Failed to resolve contact.");
-
-      final cryptoService = ref.read(cryptoServiceProvider);
-      final decryptedPlaintext = cryptoService.decryptMessage(
-        encryptedBase64: encryptedBlob,
-        mySecretKey: keyState.activeSecretKey!,
-        theirPublicKeyHex: senderPubKey,
-      );
-
-      Map<String, dynamic> data;
-      try {
-        data = jsonDecode(decryptedPlaintext) as Map<String, dynamic>;
-      } catch (_) {
-        if (contact.status == ContactStatus.active) {
-          final chatRepo = ref.read(chatRepositoryProvider);
-          if (chatRepo == null) return;
-          await chatRepo.saveMessage(
-            messageId: messageId,
-            contactId: contact.id,
-            content: decryptedPlaintext,
-            isFromMe: false,
-          );
+      if (decoded is! Map<String, dynamic>) {
+        if (contact != null && contact.status == ContactStatus.active) {
+          await ref
+              .read(chatRepositoryProvider)
+              ?.saveMessage(
+                messageId: messageId,
+                contactId: contact.id,
+                content: plaintext,
+                isFromMe: false,
+              );
         }
         return;
       }
@@ -236,18 +328,11 @@ class ConnectionController extends Notifier<ConnectionState> {
           .handle(
             messageId: messageId,
             senderPubKey: senderPubKey,
-            data: data,
-            contactId: contact.id,
+            data: decoded,
             contact: contact,
           );
-
-      debugPrint(
-        'Successfully decrypted and saved incoming message from ${contact.alias}: $data',
-      );
     } catch (e) {
-      debugPrint(
-        'Failed to process incoming message. Key mismatch or tampering detected. Error: $e',
-      );
+      debugPrint('Dropped an incoming message that could not be processed: $e');
     }
   }
 
@@ -255,122 +340,157 @@ class ConnectionController extends Notifier<ConnectionState> {
     Map<String, dynamic> payload,
     String groupId,
   ) async {
-    final senderPubKey = payload['sender_pub_key'] as String;
-    final encryptedBlob = payload['encrypted_blob'] as String;
-    final messageId = payload['message_id'] as String;
+    final senderPubKey = payload['sender_pub_key'];
+    final encryptedBlob = payload['encrypted_blob'];
+    final messageId = payload['message_id'];
+    if (senderPubKey is! String ||
+        encryptedBlob is! String ||
+        messageId is! String) {
+      return;
+    }
 
     final keyState = ref.read(keyControllerProvider);
-    if (keyState.activeSecretKey == null) return;
-    if (senderPubKey == keyState.publicKeyHex) return;
+    final secretKey = keyState.activeSecretKey;
+    if (secretKey == null || senderPubKey == keyState.publicKeyHex) return;
 
     try {
       final groupRepo = ref.read(groupRepositoryProvider);
       if (groupRepo == null) return;
+      if (await groupRepo.getGroupById(groupId) == null) return;
 
-      final group = await groupRepo.getGroupById(groupId);
-      if (group == null) return;
+      final sender = await groupRepo.getMember(groupId, senderPubKey);
+      if (sender == null) return;
 
-      final cryptoService = ref.read(cryptoServiceProvider);
-      final decryptedPlaintext = cryptoService.decryptMessage(
-        encryptedBase64: encryptedBlob,
-        mySecretKey: keyState.activeSecretKey!,
-        theirPublicKeyHex: senderPubKey,
-      );
+      final plaintext = ref
+          .read(cryptoServiceProvider)
+          .decryptMessage(
+            encryptedBase64: encryptedBlob,
+            mySecretKey: secretKey,
+            theirPublicKeyHex: senderPubKey,
+          );
+      final data = jsonDecode(plaintext);
+      if (data is! Map<String, dynamic>) return;
 
-      final data = jsonDecode(decryptedPlaintext) as Map<String, dynamic>;
+      // The relay-visible group ID isn't authenticated; the one inside the
+      // ciphertext is. A mismatch means the frame was moved between groups.
+      if (data['group_id'] != groupId) return;
 
-      if (data['type'] == 'group_text') {
-        final sender = await groupRepo.getMember(groupId, senderPubKey);
-        if (sender == null) {
-          debugPrint('Ignored group_text from non-member $senderPubKey.');
-          return;
-        }
-        await groupRepo.saveGroupMessage(
-          messageId: messageId,
-          groupId: groupId,
-          senderPubKey: senderPubKey,
-          content: data['content'] as String,
-          isFromMe: false,
-        );
-        debugPrint('Saved incoming group message in group $groupId.');
-      } else if (data['type'] == 'group_update') {
-        final updateType = data['update_type'] as String?;
-        switch (updateType) {
-          case 'rename':
-            final name = data['name'] as String?;
-            await groupRepo.updateGroupName(groupId, name);
-            debugPrint('Group $groupId renamed to $name.');
-            break;
-          case 'member_added':
-            final addedAlias = data['alias'] as String;
-            await groupRepo.addMember(
-              groupId: groupId,
-              publicKey: data['pub_key'] as String,
-              alias: addedAlias,
-              isAdmin: false,
-            );
-            await groupRepo.saveGroupMessage(
-              messageId: const Uuid().v4(),
-              groupId: groupId,
-              senderPubKey: 'system',
-              content: '$addedAlias was added to the group',
-              isFromMe: false,
-            );
-            debugPrint('Member ${data['pub_key']} added to group $groupId.');
-            break;
-          case 'member_removed':
-            final removedKey = data['pub_key'] as String;
-            final removedAlias = data['alias'] as String? ?? '';
-            final myKey = ref.read(keyControllerProvider).publicKeyHex;
-            await groupRepo.removeMember(groupId, removedKey);
-            await groupRepo.saveGroupMessage(
-              messageId: const Uuid().v4(),
-              groupId: groupId,
-              senderPubKey: 'system',
-              content: removedKey == myKey
-                  ? 'You were removed from this group'
-                  : '$removedAlias was removed from the group',
-              isFromMe: false,
-            );
-            debugPrint('Member $removedKey removed from group $groupId.');
-            break;
-          case 'member_left':
-            final leftKey = data['pub_key'] as String;
-            final leftAlias = data['alias'] as String? ?? '';
-            await groupRepo.removeMember(groupId, leftKey);
-            await groupRepo.saveGroupMessage(
-              messageId: const Uuid().v4(),
-              groupId: groupId,
-              senderPubKey: 'system',
-              content: '$leftAlias has left',
-              isFromMe: false,
-            );
-            debugPrint('Member $leftKey left group $groupId.');
-            break;
-          case 'read_receipt':
-            final lastReadMessageId = data['last_read_message_id'] as String?;
-            if (lastReadMessageId != null) {
-              await groupRepo.upsertReadReceipt(
-                groupId: groupId,
-                memberPubKey: senderPubKey,
-                lastReadMessageId: lastReadMessageId,
-              );
-              debugPrint('Read receipt from $senderPubKey in group $groupId.');
-            }
-            break;
-          case 'profile_pic':
-            final picBase64 = data['pic_base64'] as String?;
-            final bytes = picBase64 != null
-                ? base64Decode(picBase64)
-                : null;
-            await groupRepo.updateGroupProfilePicture(groupId, bytes);
-            debugPrint('Group $groupId profile pic updated.');
-            break;
-        }
+      switch (data['type']) {
+        case 'group_text':
+          final content = data['content'];
+          if (content is! String) return;
+          final senderContact = await ref
+              .read(contactsRepositoryProvider)
+              ?.getContactByPublicKey(senderPubKey);
+          if (senderContact?.status == ContactStatus.blocked) return;
+          await groupRepo.saveGroupMessage(
+            messageId: messageId,
+            groupId: groupId,
+            senderPubKey: senderPubKey,
+            content: content,
+            isFromMe: false,
+          );
+        case 'group_update':
+          await _applyGroupUpdate(
+            groupRepo,
+            groupId,
+            sender,
+            data,
+            keyState.publicKeyHex,
+          );
       }
     } catch (e) {
       debugPrint('Failed to process incoming group message: $e');
     }
+  }
+
+  /// Applies a group change from [sender]. Membership and naming changes
+  /// are accepted only from an admin, and a member can only announce their
+  /// own departure.
+  Future<void> _applyGroupUpdate(
+    GroupRepository groupRepo,
+    String groupId,
+    GroupMember sender,
+    Map<String, dynamic> data,
+    String? myPubKey,
+  ) async {
+    final updateType = data['update_type'];
+    if (_adminOnlyUpdates.contains(updateType) && !sender.isAdmin) return;
+
+    switch (updateType) {
+      case 'rename':
+        final name = data['name'];
+        await groupRepo.updateGroupName(groupId, name is String ? name : null);
+      case 'member_added':
+        final addedKey = data['pub_key'];
+        final addedAlias = data['alias'];
+        if (addedKey is! String ||
+            !CryptoService.isPublicKeyHex(addedKey) ||
+            addedAlias is! String) {
+          return;
+        }
+        await groupRepo.addMember(
+          groupId: groupId,
+          publicKey: addedKey,
+          alias: addedAlias,
+          isAdmin: false,
+        );
+        await _saveSystemMessage(
+          groupRepo,
+          groupId,
+          '$addedAlias was added to the group',
+        );
+      case 'member_removed':
+        final removedKey = data['pub_key'];
+        if (removedKey is! String) return;
+        final removed = await groupRepo.getMember(groupId, removedKey);
+        if (removed == null) return;
+        await groupRepo.removeMember(groupId, removedKey);
+        await _saveSystemMessage(
+          groupRepo,
+          groupId,
+          removedKey == myPubKey
+              ? 'You were removed from this group'
+              : '${removed.alias} was removed from the group',
+        );
+      case 'member_left':
+        if (data['pub_key'] != sender.publicKey) return;
+        await groupRepo.removeMember(groupId, sender.publicKey);
+        await _saveSystemMessage(
+          groupRepo,
+          groupId,
+          '${sender.alias} has left',
+        );
+      case 'read_receipt':
+        final lastReadMessageId = data['last_read_message_id'];
+        if (lastReadMessageId is! String) return;
+        await groupRepo.upsertReadReceipt(
+          groupId: groupId,
+          memberPubKey: sender.publicKey,
+          lastReadMessageId: lastReadMessageId,
+        );
+      case 'profile_pic':
+        final picBase64 = data['pic_base64'];
+        final bytes = picBase64 is String ? base64Decode(picBase64) : null;
+        if (bytes != null && bytes.length > maxProfilePictureBytes) return;
+        await groupRepo.updateGroupProfilePicture(groupId, bytes);
+    }
+  }
+
+  /// Saves a locally generated notice, such as a membership change, in the
+  /// group's history.
+  Future<void> _saveSystemMessage(
+    GroupRepository groupRepo,
+    String groupId,
+    String content,
+  ) {
+    return groupRepo.saveGroupMessage(
+      messageId: const Uuid().v4(),
+      groupId: groupId,
+      senderPubKey: 'system',
+      content: content,
+      isFromMe: false,
+    );
   }
 }
 

@@ -62,7 +62,7 @@ void showAppLockInfo(BuildContext context) {
           ),
           const SizedBox(height: 12),
           Text(
-            'The app content is hidden while locked so it does not appear in the app switcher.',
+            'While app lock is on, the app content is hidden whenever you leave the app, so it does not appear in the app switcher. On Android, screenshots are also blocked.',
             style: Theme.of(context).textTheme.bodySmall!.copyWith(
               color: AppColors.onSecondaryBackground,
             ),

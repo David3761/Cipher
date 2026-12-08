@@ -1,13 +1,23 @@
 import 'dart:convert';
 
-import 'package:sodium_libs/sodium_libs.dart';
+import 'package:sodium_libs/sodium_libs_sumo.dart';
 import 'package:flutter/foundation.dart';
 
 class CryptoService {
-  late Sodium _sodium;
+  /// The domain-separation label of the relay login proof. It must match the
+  /// relay's `authContext`.
+  static const _authContext = 'cipher-auth-v1';
+
+  /// Matches a lowercase hex-encoded 32-byte key.
+  static final _publicKeyPattern = RegExp(r'^[0-9a-f]{64}$');
+
+  /// Whether [value] is a lowercase hex-encoded 32-byte public key.
+  static bool isPublicKeyHex(String value) => _publicKeyPattern.hasMatch(value);
+
+  late SodiumSumo _sodium;
 
   Future<void> init() async {
-    _sodium = await SodiumInit.init();
+    _sodium = await SodiumSumoInit.init();
   }
 
   KeyPair generateNewKeyPair() {
@@ -25,9 +35,9 @@ class CryptoService {
     }
   }
 
-  KeyPair importPrivateKey(SecureKey secureSecretKey) {
-    return _sodium.crypto.box.seedKeyPair(secureSecretKey);
-  }
+  /// Returns the X25519 public key that belongs to [secretKey].
+  Uint8List derivePublicKey(SecureKey secretKey) =>
+      _sodium.crypto.scalarmult.base(n: secretKey);
 
   Uint8List _hexDecode(String hexStr) {
     hexStr = hexStr.replaceAll(' ', '').toLowerCase();
@@ -72,18 +82,35 @@ class CryptoService {
     }
   }
 
-  Uint8List decryptChallenge({
-    required Uint8List sealed,
-    required Uint8List nonce,
-    required Uint8List theirPublicKey,
+  /// Returns the proof that answers the relay's login [challenge].
+  ///
+  /// Both sides derive crypto_kx session keys for the relay's ephemeral key
+  /// and this account's key, and the proof is a keyed BLAKE2b MAC of the
+  /// challenge. Nothing the relay sends is ever decrypted, so the handshake
+  /// can't be abused to recover message plaintext.
+  Uint8List computeAuthProof({
+    required Uint8List serverEphemeralPublicKey,
+    required Uint8List challenge,
+    required String myPublicKeyHex,
     required SecureKey mySecretKey,
   }) {
-    return _sodium.crypto.box.openEasy(
-      cipherText: sealed,
-      nonce: nonce,
-      publicKey: theirPublicKey,
-      secretKey: mySecretKey,
+    final sessionKeys = _sodium.crypto.kx.clientSessionKeys(
+      clientPublicKey: _hexDecode(myPublicKeyHex),
+      clientSecretKey: mySecretKey,
+      serverPublicKey: serverEphemeralPublicKey,
     );
+    try {
+      return _sodium.crypto.genericHash(
+        message: Uint8List.fromList([
+          ...utf8.encode(_authContext),
+          ...challenge,
+        ]),
+        outLen: 32,
+        key: sessionKeys.tx,
+      );
+    } finally {
+      sessionKeys.dispose();
+    }
   }
 
   String decryptMessage({

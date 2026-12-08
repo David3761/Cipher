@@ -1,4 +1,5 @@
 import 'package:chat/core/database/app_database.dart';
+import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/providers.dart';
 import 'package:chat/core/theme/theme.dart';
 import 'package:chat/features/contacts/contacts_repository.dart';
@@ -107,7 +108,15 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final contactsAsync = ref.watch(contactsStreamProvider);
+    // Only accepted contacts can be invited; someone who never accepted
+    // shouldn't receive the group's member list.
+    final contactsAsync = ref
+        .watch(contactsStreamProvider)
+        .whenData(
+          (contacts) => contacts
+              .where((contact) => contact.status == ContactStatus.active)
+              .toList(),
+        );
 
     return Scaffold(
       appBar: AppBar(

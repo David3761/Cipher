@@ -8,7 +8,7 @@ class ProfileAvatar extends StatelessWidget {
   final double radius;
   final Color backgroundColor;
   final Color iconColor;
-  final IconData fallbackIcon;
+  final FaIconData fallbackIcon;
   final double iconSize;
   final VoidCallback? onTap;
 

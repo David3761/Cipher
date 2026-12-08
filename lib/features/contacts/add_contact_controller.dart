@@ -1,5 +1,6 @@
 import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/providers.dart';
+import 'package:chat/core/security/crypto_service.dart';
 import 'package:chat/features/chat/chat_controller.dart';
 import 'package:chat/features/key_management/key_controller.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,7 +24,7 @@ class AddContactController extends Notifier<AddContactState> {
     }
 
     final cleanKey = publicKey.trim().replaceAll(' ', '').toLowerCase();
-    if (cleanKey.length != 64) {
+    if (!CryptoService.isPublicKeyHex(cleanKey)) {
       state = AddContactState(
         error: 'Invalid Public Key. Must be 64 hex characters.',
       );
@@ -47,7 +48,7 @@ class AddContactController extends Notifier<AddContactState> {
         disappearingAfterSeconds: defaultSeconds,
       );
 
-      final newContact = await repository.getContactByPublicKey(publicKey);
+      final newContact = await repository.getContactByPublicKey(cleanKey);
       if (newContact != null) {
         final chatController = ref.read(
           chatControllerProvider(newContact.id).notifier,

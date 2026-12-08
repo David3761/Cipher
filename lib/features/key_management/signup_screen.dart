@@ -186,6 +186,12 @@ class _SignUpScreenState extends ConsumerState<SignUpScreen> {
                           const SizedBox(height: 32),
                           TextField(
                             controller: _keyController,
+                            // Keep the keyboard from learning or suggesting
+                            // the private key.
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            enableIMEPersonalizedLearning: false,
+                            keyboardType: TextInputType.visiblePassword,
                             onChanged: (_) {
                               if (_inputError != null) {
                                 setState(() => _inputError = null);

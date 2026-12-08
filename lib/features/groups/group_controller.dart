@@ -218,7 +218,7 @@ class GroupChatController extends AsyncNotifier<void> {
         encryptedBlob: blob,
       );
     } catch (e) {
-      debugPrint('Failed to send group invite to $recipientPubKey: $e');
+      debugPrint('Failed to send group invite: $e');
     }
   }
 }

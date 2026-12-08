@@ -55,12 +55,12 @@ void showMaskTrafficInfo(BuildContext context) {
           ),
           const SizedBox(height: 16),
           Text(
-            'When enabled, your app periodically sends encrypted dummy messages to the server at random intervals.',
+            'When enabled, your app sends dummy messages to the server at random intervals. They are sized like your real messages and acknowledged by the server just like them.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 12),
           Text(
-            'This makes it impossible for a network observer to determine when you are actually sending messages, as real and dummy traffic are indistinguishable.',
+            'This makes it harder for someone watching your network connection to tell when you are actually sending messages. The server itself still knows which messages are dummies, because it has to discard them.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 12),

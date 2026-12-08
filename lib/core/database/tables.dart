@@ -34,6 +34,10 @@ class Groups extends Table {
   TextColumn get name => text().nullable()();
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
   BlobColumn get profilePicture => blob().nullable()();
+
+  /// The secret an admin puts in the group's QR invite. Join requests must
+  /// present it, so knowing the group ID alone isn't enough to get in.
+  TextColumn get inviteToken => text().nullable()();
 }
 
 class GroupMembers extends Table {

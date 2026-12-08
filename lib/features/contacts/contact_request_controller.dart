@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:chat/core/database/app_database.dart';
 import 'package:chat/core/database/tables.dart';
 import 'package:chat/features/profile/profile_picture_controller.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../core/providers.dart';
@@ -17,46 +18,54 @@ class ContactRequestController extends Notifier<Contact?> {
     state = contact;
   }
 
-  Future<void> accept(Contact contact) async {
+  /// Accepts [contact]'s request. The contact becomes active only after the
+  /// acceptance has been handed to the relay, so both sides end up in the
+  /// same state. Returns `false` if it couldn't be sent.
+  Future<bool> accept(Contact contact) async {
+    state = null;
+
     final contactsRepo = ref.read(contactsRepositoryProvider);
-    if (contactsRepo == null) return;
-
-    await contactsRepo.updateContactStatus(contact.id, ContactStatus.active);
-
     final keyState = ref.read(keyControllerProvider);
+    final secretKey = keyState.activeSecretKey;
     final cryptoService = ref.read(cryptoServiceProvider);
     final wsService = ref.read(webSocketServiceProvider);
     final storageService = ref.read(secureStorageProvider);
 
-    if (keyState.activeSecretKey == null) return;
+    if (contactsRepo == null || secretKey == null) return false;
     final myPubKey = await storageService.getLastActiveAccount();
-    if (myPubKey == null) return;
+    if (myPubKey == null) return false;
 
     final myNickname = keyState.nickname ?? 'User${myPubKey.substring(0, 5)}';
 
-    final encryptedBlob = cryptoService.encryptMessage(
-      plainText: jsonEncode({
-        'type': 'contact_request_accepted',
-        'nickname': myNickname,
-      }),
-      mySecretKey: keyState.activeSecretKey!,
-      theirPublicKeyHex: contact.publicKey,
-    );
+    try {
+      final encryptedBlob = cryptoService.encryptMessage(
+        plainText: jsonEncode({
+          'type': 'contact_request_accepted',
+          'nickname': myNickname,
+        }),
+        mySecretKey: secretKey,
+        theirPublicKeyHex: contact.publicKey,
+      );
 
-    wsService.sendMessage(
-      messageId: const Uuid().v4(),
-      senderPubKey: myPubKey,
-      recipientPubKey: contact.publicKey,
-      encryptedBlob: encryptedBlob,
-    );
+      wsService.sendMessage(
+        messageId: const Uuid().v4(),
+        senderPubKey: myPubKey,
+        recipientPubKey: contact.publicKey,
+        encryptedBlob: encryptedBlob,
+      );
+    } catch (e) {
+      debugPrint('Failed to send the contact acceptance: $e');
+      return false;
+    }
+
+    await contactsRepo.updateContactStatus(contact.id, ContactStatus.active);
 
     unawaited(
       ref
           .read(profilePictureControllerProvider)
           .sendMyProfilePicTo(contact.publicKey),
     );
-
-    state = null;
+    return true;
   }
 
   Future<void> decline(Contact contact) async {

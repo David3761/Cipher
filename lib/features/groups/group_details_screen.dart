@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'package:flutter/services.dart';
 
 import 'package:chat/core/database/app_database.dart';
+import 'package:chat/core/database/tables.dart';
 import 'package:chat/core/theme/theme.dart';
 import 'package:chat/core/widgets/skeleton_bone.dart';
 import 'package:chat/core/widgets/skeletonizer.dart';
@@ -19,6 +20,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+import 'package:intl/intl.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 class GroupDetailsScreen extends ConsumerStatefulWidget {
@@ -79,12 +81,21 @@ class _GroupDetailsScreenState extends ConsumerState<GroupDetailsScreen> {
     });
   }
 
-  void _showQrInvite(String displayName, String myPubKey) {
+  Future<void> _showQrInvite(String displayName, String myPubKey) async {
+    final repo = ref.read(groupRepositoryProvider);
+    if (repo == null) return;
+
+    // The token is what authorizes a join; the admin's device rejects join
+    // requests that don't carry it.
+    final token = await repo.getOrCreateInviteToken(widget.group.groupId);
+    if (!mounted) return;
+
     final qrData = jsonEncode({
       'type': 'group_invite_link',
       'group_id': widget.group.groupId,
       'admin': myPubKey,
       'name': displayName,
+      'token': token,
     });
 
     showModalBottomSheet(
@@ -140,7 +151,11 @@ class _GroupDetailsScreenState extends ConsumerState<GroupDetailsScreen> {
     final contacts = ref.read(contactsStreamProvider).asData?.value ?? [];
     final currentPubKeys = currentMembers.map((m) => m.publicKey).toSet();
     final available = contacts
-        .where((c) => !currentPubKeys.contains(c.publicKey))
+        .where(
+          (contact) =>
+              contact.status == ContactStatus.active &&
+              !currentPubKeys.contains(contact.publicKey),
+        )
         .toList();
 
     if (available.isEmpty) {
@@ -653,14 +668,17 @@ class _GroupDetailsScreenState extends ConsumerState<GroupDetailsScreen> {
                         ),
                       ),
 
-                      const Padding(
-                        padding: EdgeInsets.symmetric(
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
                           horizontal: 24.0,
                           vertical: 16.0,
                         ),
                         child: Text(
-                          'Created by you.\nCreated 11 Apr 2020.',
-                          style: TextStyle(color: AppColors.grey, fontSize: 13),
+                          'Created ${DateFormat.yMMMd().format(liveGroup?.createdAt ?? widget.group.createdAt)}.',
+                          style: const TextStyle(
+                            color: AppColors.grey,
+                            fontSize: 13,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 32),

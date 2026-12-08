@@ -27,9 +27,7 @@ class TorToggleNotifier extends AsyncNotifier<bool> {
     await storage.setTorEnabled(pubKey, next);
     state = AsyncData(next);
 
-    if (next) {
-      await ref.read(torProvider.notifier).start();
-    } else {
+    if (!next) {
       await ref.read(torProvider.notifier).stop();
     }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:chat/core/providers.dart';
 import 'package:chat/features/groups/group_repository.dart';
@@ -10,23 +11,47 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
 
+/// The largest profile or group picture sent or accepted, in bytes.
+const maxProfilePictureBytes = 256 * 1024;
+
 class ProfilePictureController {
   final Ref _ref;
   ProfilePictureController(this._ref);
 
+  /// Lets the user pick an image and re-encodes it as a small JPEG, which
+  /// also drops metadata such as EXIF location. Returns `null` if nothing
+  /// was picked or the image can't be brought under
+  /// [maxProfilePictureBytes].
   Future<Uint8List?> pickAndCompress({
     ImageSource source = ImageSource.gallery,
   }) async {
     final result = await ImagePicker().pickImage(source: source);
     if (result == null) return null;
-    final bytes = await result.readAsBytes();
-    return FlutterImageCompress.compressWithList(
-      bytes,
-      minWidth: 256,
-      minHeight: 256,
-      quality: 70,
-      format: CompressFormat.jpeg,
-    );
+
+    final Uint8List bytes;
+    try {
+      bytes = await result.readAsBytes();
+    } finally {
+      // The picker leaves an unencrypted copy in the app's cache.
+      try {
+        await File(result.path).delete();
+      } catch (e) {
+        debugPrint('Could not delete the picked image copy: $e');
+      }
+    }
+
+    for (final quality in [70, 50, 30]) {
+      final compressed = await FlutterImageCompress.compressWithList(
+        bytes,
+        minWidth: 256,
+        minHeight: 256,
+        quality: quality,
+        format: CompressFormat.jpeg,
+        keepExif: false,
+      );
+      if (compressed.length <= maxProfilePictureBytes) return compressed;
+    }
+    return null;
   }
 
   Future<void> updateMyProfilePicture(Uint8List? bytes) async {
@@ -65,7 +90,7 @@ class ProfilePictureController {
           encryptedBlob: encrypted,
         );
       } catch (e) {
-        debugPrint('Failed to sync profile pic to ${contact.alias}: $e');
+        debugPrint('Failed to sync profile picture to a contact: $e');
       }
     }
   }
@@ -100,7 +125,7 @@ class ProfilePictureController {
         encryptedBlob: encrypted,
       );
     } catch (e) {
-      debugPrint('Failed to send profile pic to $recipientPubKey: $e');
+      debugPrint('Failed to send profile picture: $e');
     }
   }
 
@@ -137,19 +162,26 @@ class ProfilePictureController {
           mySecretKey: keyState.activeSecretKey!,
           theirPublicKeyHex: member.publicKey,
         );
-        recipients.add({'pub_key': member.publicKey, 'encrypted_blob': encrypted});
+        recipients.add({
+          'pub_key': member.publicKey,
+          'encrypted_blob': encrypted,
+        });
       } catch (e) {
-        debugPrint('Failed to encrypt group pic for ${member.alias}: $e');
+        debugPrint('Failed to encrypt the group picture for a member: $e');
       }
     }
 
     if (recipients.isNotEmpty) {
-      wsService.sendGroupMessage(
-        messageId: const Uuid().v4(),
-        groupId: groupId,
-        senderPubKey: myPubKey,
-        recipients: recipients,
-      );
+      try {
+        wsService.sendGroupMessage(
+          messageId: const Uuid().v4(),
+          groupId: groupId,
+          senderPubKey: myPubKey,
+          recipients: recipients,
+        );
+      } catch (e) {
+        debugPrint('Failed to send the group picture: $e');
+      }
     }
   }
 }
